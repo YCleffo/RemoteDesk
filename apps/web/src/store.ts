@@ -1,0 +1,25 @@
+import { defineStore } from 'pinia'
+import { parseStatus, type ServerStatus } from './status'
+
+export const useStatusStore = defineStore('status', {
+  state: () => ({ status: null as ServerStatus | null, loading: false, error: '' }),
+  actions: {
+    async refresh() {
+      if (this.loading) return
+      this.loading = true
+      this.error = ''
+      this.status = null
+      try {
+        const response = await fetch('/api/v1/status', {
+          cache: 'no-store', signal: AbortSignal.timeout(5000),
+        })
+        if (!response.ok) throw new Error('HTTP ' + response.status)
+        this.status = parseStatus(await response.json())
+      } catch {
+        this.error = 'Сервер недоступен или вернул несовместимый ответ.'
+      } finally {
+        this.loading = false
+      }
+    },
+  },
+})

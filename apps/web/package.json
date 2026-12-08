@@ -1,0 +1,27 @@
+{
+  "name": "@remotedesk/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "check": "vue-tsc --noEmit",
+    "test": "node --test ../../tests/pwa.test.mjs && vitest run",
+    "build": "vue-tsc --noEmit && vite build",
+    "check:release": "node scripts/check-release.mjs"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "vue": "3.5.47",
+    "pinia": "3.0.4"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "6.1.1",
+    "vite": "8.4.1",
+    "typescript": "5.9.3",
+    "vue-tsc": "3.4.1",
+    "vitest": "5.1.2"
+  }
+}

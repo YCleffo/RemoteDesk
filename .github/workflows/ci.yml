@@ -1,0 +1,100 @@
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: apps/server/go.mod
+          cache-dependency-path: apps/server/go.sum
+      - run: test -z "$(gofmt -l .)"
+      - run: go mod verify
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: go build ./cmd/server
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: npm run build
+      - run: npm run check:release
+      - run: npm audit --omit=dev --audit-level=high --fetch-retries=1 --fetch-timeout=15000
+  rust:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - run: cargo +stable fmt --all -- --check
+      - run: cargo +stable clippy --workspace --locked --all-targets -- -D warnings
+      - run: cargo +stable test --workspace --locked
+      - run: cargo +stable build -p remotedesk-agent --locked
+      - run: cargo +stable build -p remotedesk-native --locked
+      - run: ./scripts/check-native-policy.ps1
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      REMOTEDESK_TEST_PROJECT: remotedesk-ci
+      REMOTE_DESK_HTTP_PORT: '18780'
+      REMOTEDESK_TEST_URL: http://127.0.0.1:18780
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Generate disposable database password
+        run: |
+          password="$(openssl rand -hex 32)"
+          echo "::add-mask::$password"
+          echo "POSTGRES_PASSWORD=$password" >> "$GITHUB_ENV"
+      - run: docker compose config -q
+      - run: docker compose -p remotedesk-ci up --build -d
+      - run: |
+          for i in $(seq 1 40); do
+            if curl -fsS "$REMOTEDESK_TEST_URL/readyz"; then exit 0; fi
+            sleep 1
+          done
+          docker compose -p remotedesk-ci logs --tail 30 server
+          exit 1
+      - run: node --test tests/identity.test.mjs tests/security.test.mjs
+      - run: node --test tests/operations.test.mjs
+      - if: always()
+        run: docker compose -p remotedesk-ci down -v --remove-orphans --rmi local
+  network:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate disposable TURN secret
+        run: |
+          secret="$(openssl rand -hex 32)"
+          echo "::add-mask::$secret"
+          echo "TURN_TEST_SECRET=$secret" >> "$GITHUB_ENV"
+      - run: docker compose -f infrastructure/network/compose.yaml -p remotedesk-net-ci config -q
+      - run: docker compose -f infrastructure/network/compose.yaml -p remotedesk-net-ci up -d turn
+      - run: docker compose -f infrastructure/network/compose.yaml -p remotedesk-net-ci run --build --rm probe
+      - if: always()
+        run: docker compose -f infrastructure/network/compose.yaml -p remotedesk-net-ci down -v --remove-orphans --rmi local

@@ -1,0 +1,28 @@
+server {
+    listen 443 ssl;
+    server_name _;
+    ssl_certificate /etc/remotedesk/tls/fullchain.pem;
+    ssl_certificate_key /etc/remotedesk/tls/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    access_log off;
+    set $request_origin $scheme://$http_host;
+    if ($request_origin != "${REMOTEDESK_HTTPS_ORIGIN}") { return 421; }
+
+    root /usr/share/nginx/html;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+    add_header X-Frame-Options DENY always;
+    add_header Content-Security-Policy "default-src 'self'; media-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+
+    location /api/ {
+        client_max_body_size 8k;
+        proxy_pass http://server:8080;
+        proxy_set_header Host 127.0.0.1:8080;
+        proxy_set_header X-Forwarded-Host "";
+        proxy_set_header X-Forwarded-For "";
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 15s;
+    }
+    location / { try_files $uri $uri/ =404; }
+}

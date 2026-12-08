@@ -1,0 +1,3 @@
+[workspace]
+members = ["apps/agent-windows", "crates/data-contract", "apps/native"]
+resolver = "2"

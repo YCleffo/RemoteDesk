@@ -1,0 +1,68 @@
+name: remotedesk-network-test
+services:
+  certgen:
+    image: golang:1.25-bookworm
+    network_mode: none
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        umask 077
+        openssl req -x509 -newkey rsa:2048 -nodes -days 1 -sha256 -subj /CN=RemoteDesk-ephemeral-lab-CA -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign -keyout /tmp/ca.key -out /ca/ca.crt
+        openssl req -new -newkey rsa:2048 -nodes -subj /CN=turn -keyout /keys/turn.key -out /tmp/turn.csr
+        printf 'subjectAltName=DNS:turn\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n' >/tmp/turn.ext
+        openssl x509 -req -in /tmp/turn.csr -CA /ca/ca.crt -CAkey /tmp/ca.key -CAcreateserial -days 1 -sha256 -extfile /tmp/turn.ext -out /keys/turn.crt
+        rm -f /tmp/ca.key /tmp/turn.csr /tmp/turn.ext /ca/ca.srl
+        chmod 644 /ca/ca.crt /keys/turn.crt
+        chown 65534:65534 /keys/turn.key
+        chmod 600 /keys/turn.key
+    volumes:
+      - turn_keys:/keys
+      - turn_ca:/ca
+    security_opt: ["no-new-privileges:true"]
+  turn:
+    image: coturn/coturn:4.19.2-r0
+    depends_on:
+      certgen:
+        condition: service_completed_successfully
+    command:
+      - "-n"
+      - "--log-file=stdout"
+      - "--realm=remotedesk.test"
+      - "--use-auth-secret"
+      - "--static-auth-secret=${TURN_TEST_SECRET:?Generated per test}"
+      - "--tls-listening-port=443"
+      - "--cert=/keys/turn.crt"
+      - "--pkey=/keys/turn.key"
+      - "--min-port=49160"
+      - "--max-port=49179"
+      - "--total-quota=8"
+      - "--user-quota=4"
+      - "--no-multicast-peers"
+      - "--max-allocate-lifetime=120"
+      - "--no-tcp-relay"
+    volumes:
+      - turn_keys:/keys:ro
+    networks:
+      lab:
+        aliases: [turn-invalid]
+    security_opt: ["no-new-privileges:true"]
+  probe:
+    build:
+      context: ../../apps/server
+      target: netprobe
+    environment:
+      TURN_TEST_SECRET: ${TURN_TEST_SECRET:?Generated per test}
+      SSL_CERT_FILE: /ca/ca.crt
+    volumes:
+      - turn_ca:/ca:ro
+    networks: [lab]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+networks:
+  lab:
+    internal: true
+volumes:
+  turn_keys:
+  turn_ca:

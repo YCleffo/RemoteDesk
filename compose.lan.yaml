@@ -1,0 +1,27 @@
+# Opt-in, attended LAN acceptance. Keep this on the existing remotedesk project.
+services:
+  server:
+    environment:
+      REMOTEDESK_HTTPS_ORIGIN: ${REMOTEDESK_HTTPS_ORIGIN:?Set the trusted LAN HTTPS origin}
+      REMOTEDESK_STUN_URLS: ${REMOTEDESK_STUN_URLS:-}
+      REMOTEDESK_TURN_URLS: ${REMOTEDESK_TURN_URLS:-}
+      REMOTEDESK_TURN_SECRET: ${REMOTEDESK_TURN_SECRET:-}
+    ports: !reset []
+  web:
+    image: nginx:1.28-alpine
+    environment:
+      REMOTEDESK_HTTPS_ORIGIN: ${REMOTEDESK_HTTPS_ORIGIN:?Set the trusted LAN HTTPS origin}
+      NGINX_ENVSUBST_FILTER: '^REMOTEDESK_HTTPS_ORIGIN$'
+    depends_on:
+      server:
+        condition: service_healthy
+    ports:
+      - "${REMOTEDESK_LAN_IP:?Set the LAN IP to bind}:${REMOTEDESK_HTTPS_PORT:-8443}:443"
+    volumes:
+      - ./apps/web/dist:/usr/share/nginx/html:ro
+      - ./infrastructure/lan/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ${REMOTEDESK_TLS_DIR:?Set the folder with the LAN certificate and key}:/etc/remotedesk/tls:ro
+    pids_limit: 64
+    mem_limit: 128m
+    cpus: 1.0
+    security_opt: ["no-new-privileges:true"]

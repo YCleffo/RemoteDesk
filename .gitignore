@@ -1,0 +1,50 @@
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+!/.env.prod.example
+override.env
+*.key
+*.key.pem
+*-key.pem
+privkey.pem
+fullchain.pem
+*.pfx
+*.p12
+
+# Build outputs and local toolchains
+/.tools/
+/target/
+/apps/native/gen/schemas/
+/apps/server/server
+/apps/server/netprobe
+*.exe
+*.dll
+*.pdb
+*.test
+node_modules/
+/apps/web/dist/
+.vite/
+coverage/
+
+# Local diagnostics, backups and project exports
+tmp/
+*.log
+*.dump
+*.sql.gz
+/backups/
+/RemoteDesk-*.zip
+
+# IDE
+.idea/
+.vscode/
+!/.vscode/
+/.vscode/*
+!/.vscode/settings.json
+!/.vscode/extensions.json
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+.kilo

@@ -1,0 +1,51 @@
+name: remotedesk
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: remotedesk
+      POSTGRES_USER: remotedesk
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts/init-env.ps1 or set POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U remotedesk -d remotedesk"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: 2.0
+  server:
+    build:
+      context: ./apps/server
+      target: server
+    environment:
+      REMOTEDESK_DEV_MODE: "1"
+      REMOTEDESK_CONTAINER_DEV: "1"
+      REMOTEDESK_LISTEN: ":8080"
+      PGHOST: db
+      PGPORT: "5432"
+      PGDATABASE: remotedesk
+      PGUSER: remotedesk
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Run scripts/init-env.ps1 or set POSTGRES_PASSWORD}
+      PGSSLMODE: disable
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${REMOTE_DESK_HTTP_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "/server", "healthcheck"]
+      interval: 10s
+      timeout: 4s
+      retries: 3
+      start_period: 30s
+    pids_limit: 128
+    mem_limit: 256m
+    cpus: 2.0
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+volumes:
+  postgres_data:
