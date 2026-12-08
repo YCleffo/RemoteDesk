@@ -115,6 +115,16 @@ pub fn validate_offer(sdp: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::Notify;
+
+    fn watch_channel_close(channel: &RTCDataChannel, closed: &Arc<Notify>) {
+        let closed = Arc::clone(closed);
+        channel.on_close(Box::new(move || {
+            let closed = Arc::clone(&closed);
+            Box::pin(async move { closed.notify_one() })
+        }));
+    }
+
     #[test]
     fn rejects_media_and_extra_descriptions() {
         let sdp = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=sctp-port:5000\r\n";
@@ -135,6 +145,11 @@ mod tests {
             let b = create().await.unwrap();
             let mut responded = responder(&b);
             let d = a.create_data_channel(CHANNEL, None).await.unwrap();
+            let (channel_tx, mut channel_rx) = mpsc::channel(1);
+            b.sctp().on_data_channel_opened(Box::new(move |channel| {
+                let _ = channel_tx.try_send(channel);
+                Box::pin(async {})
+            }));
             let (ack_tx, mut ack_rx) = mpsc::channel(1);
             d.on_message(Box::new(move |msg| {
                 let tx = ack_tx.clone();
@@ -165,11 +180,29 @@ mod tests {
                     .unwrap();
                 assert_eq!(ack_rx.recv().await, Some(()));
                 assert_eq!(responded.recv().await, Some(()));
+
+                // Finish the channel reset on both peers while SCTP is still running.
+                let remote = channel_rx
+                    .recv()
+                    .await
+                    .expect("remote channel did not open");
+                let local_closed = Arc::new(Notify::new());
+                let remote_closed = Arc::new(Notify::new());
+                watch_channel_close(&d, &local_closed);
+                watch_channel_close(&remote, &remote_closed);
+                d.close().await?;
+                tokio::join!(local_closed.notified(), remote_closed.notified());
+                Ok::<_, webrtc::Error>(())
             })
             .await;
-            a.close().await.unwrap();
-            b.close().await.unwrap();
-            assert!(result.is_ok(), "native WebRTC roundtrip timed out");
+            let peers_closed =
+                timeout(DEADLINE, async { (a.close().await, b.close().await) }).await;
+            result
+                .expect("native WebRTC roundtrip or channel shutdown timed out")
+                .expect("could not close the diagnostic data channel");
+            let (a_closed, b_closed) = peers_closed.expect("peer shutdown timed out");
+            a_closed.expect("could not close the initiating peer");
+            b_closed.expect("could not close the responding peer");
         });
     }
 
