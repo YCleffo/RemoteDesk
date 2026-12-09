@@ -1,4 +1,5 @@
-import { MAX_CLIPBOARD_BYTES, MAX_FILE_BYTES, validName } from '../../../packages/web-sdk/data'
+export const MAX_FILE_BYTES = 100 * 1024 * 1024
+export const MAX_CLIPBOARD_BYTES = 64 * 1024
 
 let hashing = false
 
@@ -22,7 +23,6 @@ export function textBytes(text: string): Uint8Array {
 
 export async function hashSelectedFile(file: File, signal: AbortSignal): Promise<string> {
   signal.throwIfAborted()
-  if (!validName(file.name)) throw new Error('invalid_name')
   if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > MAX_FILE_BYTES) throw new Error('invalid_size')
   if (!globalThis.crypto?.subtle) throw new Error('hash_unavailable')
   if (hashing) throw new Error('hash_busy')

@@ -1,4 +1,4 @@
-export type Path = 'direct' | 'relay' | 'unknown'
+type Path = 'direct' | 'relay' | 'unknown'
 
 export type DesktopStats = {
   path: Path

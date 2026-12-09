@@ -38,12 +38,6 @@ use std::process::ExitCode;
 fn run() -> Result<(), String> {
     match command::parse(std::env::args().skip(1))? {
         Command::Help => println!("{}", command::HELP),
-        Command::Capabilities => {
-            let local_dxgi = cfg!(windows);
-            println!(
-                "{{\"stage\":\"agent\",\"remoteAccess\":false,\"localDxgi\":{local_dxgi},\"attendedHost\":{local_dxgi}}}"
-            );
-        }
         Command::CheckSession => {
             #[cfg(windows)]
             {

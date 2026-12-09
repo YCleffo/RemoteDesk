@@ -1,4 +1,4 @@
-export type View = 'devices' | 'viewer' | 'diagnostics'
+type View = 'devices' | 'viewer' | 'diagnostics'
 export function parseView(hash: string): View {
   switch (hash) {
     case '#viewer': return 'viewer'

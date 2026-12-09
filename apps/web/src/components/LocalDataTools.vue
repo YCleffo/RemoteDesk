@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, shallowRef } from 'vue'
-import { hashSelectedFile, textBytes, validDigest } from '../local-data'
-import { MAX_CLIPBOARD_BYTES, MAX_FILE_BYTES, validName } from '../../../../packages/web-sdk/data'
+import { hashSelectedFile, MAX_CLIPBOARD_BYTES, MAX_FILE_BYTES, textBytes, validDigest } from '../local-data'
 
 const selected = shallowRef<File | null>(null)
 const fileInput = ref<HTMLInputElement | null>(null)
@@ -25,8 +24,8 @@ function choose(event: Event) {
   const file = input.files?.[0]
   digest.value = ''; fileStatus.value = ''; selected.value = null
   if (!file) return
-  if (!validName(file.name) || file.size > MAX_FILE_BYTES) {
-    fileStatus.value = 'Файл не соответствует ограничениям имени или размера (100 МиБ).'
+  if (file.size > MAX_FILE_BYTES) {
+    fileStatus.value = 'Файл превышает лимит 100 МиБ.'
     input.value = ''
     return
   }

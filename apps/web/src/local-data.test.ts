@@ -1,18 +1,17 @@
 import { describe, expect, it, vi } from 'vitest'
-import { hashSelectedFile, textBytes, validDigest } from './local-data'
-import { MAX_FILE_BYTES, MAX_CLIPBOARD_BYTES } from '../../../packages/web-sdk/data'
+import { hashSelectedFile, MAX_CLIPBOARD_BYTES, MAX_FILE_BYTES, textBytes, validDigest } from './local-data'
 
 describe('local-only data tools', () => {
   it('hashes explicit file content and an empty file', async () => {
     const signal = new AbortController().signal
-    expect(await hashSelectedFile(new File(['abc'], 'test.txt'), signal)).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
+    expect(await hashSelectedFile(new File(['abc'], 'мой файл.txt'), signal)).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
     expect(await hashSelectedFile(new File([], 'empty.txt'), signal)).toBe('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')
   })
-  it('rejects invalid metadata before reading bytes', async () => {
-    for (const [name, size] of [['CON.txt', 1], ['valid.bin', MAX_FILE_BYTES + 1]]) {
+  it('rejects invalid sizes before reading bytes', async () => {
+    for (const size of [-1, 0.5, Number.NaN, MAX_FILE_BYTES + 1]) {
       const read = vi.fn()
-      const file = { name, size, arrayBuffer: read } as unknown as File
-      await expect(hashSelectedFile(file, new AbortController().signal)).rejects.toBeDefined()
+      const file = { size, arrayBuffer: read } as unknown as File
+      await expect(hashSelectedFile(file, new AbortController().signal)).rejects.toThrow('invalid_size')
       expect(read).not.toHaveBeenCalled()
     }
   })

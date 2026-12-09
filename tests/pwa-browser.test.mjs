@@ -17,6 +17,8 @@ const dist=resolve('apps/web/dist')
 assert.ok(existsSync(join(dist,'index.html')), 'Build web first')
 const dir=await mkdtemp(join(tmpdir(),'remotedesk-pwa-test-'))
 const profile=join(dir,'profile')
+const baselinePath='/_fixture_baseline/'
+const csp="default-src 'self'; media-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 const mime={'.html':'text/html; charset=utf-8','.js':'text/javascript','.css':'text/css','.json':'application/json','.webmanifest':'application/manifest+json','.png':'image/png'}
 let server,child,socket
 let authenticated=false, mutations=0
@@ -58,11 +60,25 @@ async function evaluate(expression){
   if(r.exceptionDetails)throw new Error('Browser evaluation failed: '+expression)
   return r.result.value
 }
+async function cacheSnapshot(){
+  return evaluate(`(async () => Promise.all((await caches.keys()).sort().map(async name => {
+    const requests = await (await caches.open(name)).keys()
+    return [name, requests.map(request => request.method + ' ' + request.url).sort()]
+  })))()`)
+}
 try {
   server=createServer(async(req,res)=>{
     try{
       const path=new URL(req.url,'http://127.0.0.1').pathname
       res.setHeader('Cache-Control','no-store')
+      if(path===baselinePath && req.method==='GET'){
+        res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Content-Security-Policy':csp})
+        return res.end('<!doctype html><title>Browser fixture baseline</title>')
+      }
+      if(path===baselinePath+'sw.js' && req.method==='GET'){
+        res.writeHead(200,{'Content-Type':'text/javascript','Content-Security-Policy':csp})
+        return res.end(`self.addEventListener('activate', event => event.waitUntil(self.clients.claim()))`)
+      }
       if(path==='/api/v1/status'){
         res.setHeader('Content-Type','application/json')
         return res.end(JSON.stringify({service:'remotedesk',status:'ok',stage:'desktop',remoteAccess:true}))
@@ -124,7 +140,7 @@ try {
       if(req.method!=='GET'||(!['/','/sw.js','/manifest.webmanifest'].includes(path)&&!/^\/(assets|icons)\/[A-Za-z0-9._-]+$/.test(path))){res.writeHead(404);return res.end()}
       const file=join(dist,path==='/'?'index.html':path.slice(1))
       const bytes=await readFile(file)
-      res.setHeader('Content-Security-Policy', "default-src 'self'; media-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+      res.setHeader('Content-Security-Policy',csp)
       res.setHeader('Content-Type',mime[extname(file)]??'application/octet-stream')
       res.end(bytes)
     }catch{res.writeHead(404).end()}
@@ -132,7 +148,7 @@ try {
   server.requestTimeout=5000
   await new Promise((ok,no)=>{server.once('error',no);server.listen(0,'127.0.0.1',ok)})
   const url='http://127.0.0.1:'+server.address().port
-  child=spawn(browser,['--headless=new','--disable-gpu','--disable-background-networking','--disable-extensions','--disable-sync','--no-first-run','--no-default-browser-check','--no-proxy-server','--remote-debugging-port=0','--user-data-dir='+profile,url+'/#viewer'],{windowsHide:true,stdio:'ignore'})
+  child=spawn(browser,['--headless=new','--disable-gpu','--disable-background-networking','--disable-extensions','--disable-sync','--no-first-run','--no-default-browser-check','--no-proxy-server','--remote-debugging-port=0','--user-data-dir='+profile,url+baselinePath],{windowsHide:true,stdio:'ignore'})
   let launchError
   child.once('error',e=>{launchError=e})
   const port=await until(async()=>{
@@ -152,6 +168,14 @@ try {
     const msg=JSON.parse(e.data)
     if(pending.has(msg.id)){const fn=pending.get(msg.id);pending.delete(msg.id);fn(msg)}
   })
+  // Run a worker that never caches, in a separate scope on the same origin, before loading RemoteDesk.
+  // A local browser/filter may add storage when it sees a worker, not on a plain HTML page.
+  await until(()=>evaluate("document.readyState === 'complete' && document.title === 'Browser fixture baseline'"))
+  await evaluate(`navigator.serviceWorker.register(${JSON.stringify(baselinePath+'sw.js')}).then(() => true)`)
+  await until(()=>evaluate("navigator.serviceWorker.controller?.state === 'activated'"))
+  const baseline=await cacheSnapshot()
+  assert.equal(await evaluate('navigator.serviceWorker.ready.then(registration => registration.unregister())'),true)
+  await cdp('Page.navigate',{url:url+'/#viewer'})
   await until(()=>bootCheckStarted)
   await until(()=>evaluate("!!document.querySelector('.auth-panel form')"))
   const workspaceHidden="!document.querySelector('.navigation,.viewer-panel,.data-tools') && document.querySelector('.app-header').getClientRects().length===0"
@@ -159,8 +183,9 @@ try {
   assert.equal(await evaluate("document.querySelector('.auth-panel button[type=submit]').disabled"),true)
   releaseBootCheck()
   await until(()=>evaluate("document.querySelector('.auth-panel button[type=submit]')?.disabled===false"))
-  await until(()=>evaluate('navigator.serviceWorker.controller?.state === "activated"'))
-  const cacheNames=await evaluate('caches.keys()')
+  const appWorker="navigator.serviceWorker.controller?.state === 'activated' && navigator.serviceWorker.controller.scriptURL === location.origin + '/sw.js'"
+  await until(()=>evaluate(appWorker))
+  assert.deepEqual(await cacheSnapshot(),baseline,'RemoteDesk must not create or change cache entries on startup')
   for(const width of [1280,390,320]){
     await cdp('Emulation.setDeviceMetricsOverride',{width,height:800,deviceScaleFactor:1,mobile:false})
     const controlHeight=width > 760 ? 36 : 44
@@ -299,7 +324,7 @@ try {
   await cdp('Page.reload',{ignoreCache:false})
   await until(()=>evaluate("document.querySelector('.auth-panel button[type=submit]')?.disabled===false"))
   assert.equal(await evaluate(workspaceHidden),true)
-  await until(()=>evaluate('navigator.serviceWorker.controller?.state === "activated"'))
+  await until(()=>evaluate(appWorker))
 
   server.closeAllConnections()
   await new Promise(resolve=>server.close(resolve))
@@ -307,8 +332,8 @@ try {
   await cdp('Page.navigate',{url:url+'/'})
   await until(()=>evaluate("document.querySelector('h1')?.textContent==='Нет подключения'"))
   assert.equal(await evaluate("!!document.querySelector('form')"),false)
-  assert.deepEqual([cacheNames, await evaluate('caches.keys()')],[[],[]], 'The fresh profile must have no caches before or after the offline navigation')
-  console.log('PWA_BROWSER_PASS: 1280/390/320 CSS px, anonymous routes, no CacheStorage, offline fallback')
+  assert.deepEqual(await cacheSnapshot(),baseline,'RemoteDesk must not create or change cache entries, including offline')
+  console.log('PWA_BROWSER_PASS: 1280/390/320 CSS px, anonymous routes, unchanged Cache Storage, offline fallback')
 }finally{
   releaseBootCheck()
   socket?.close()

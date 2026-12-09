@@ -1,8 +1,8 @@
 import { defineStore } from 'pinia'
 
-export type Account = { id: string; email: string }
+type Account = { id: string; email: string }
 export type Device = { id: string; name: string; createdAt: string; revoked: boolean; online?: boolean }
-export type Enrollment = { id: string; code: string; expiresAt: string }
+type Enrollment = { id: string; code: string; expiresAt: string }
 export type Grant = { id: string; deviceId: string; scope: 'view' | 'control'; expiresAt: string; active: boolean; kind?: 'desktop' | 'diagnostic' }
 export class ApiError extends Error {
   constructor(public status: number, public code: string) { super(code) }
@@ -20,7 +20,7 @@ export async function request<T>(path: string, method = 'GET', body?: unknown, s
   }
   return response.status === 204 ? undefined as T : await response.json() as T
 }
-export function errorMessage(error: unknown): string {
+function errorMessage(error: unknown): string {
   const messages: Record<string, string> = {
     invalid_credentials: 'Проверьте почту и пароль (при регистрации — от 12 символов, максимум 72 байта).',
     account_unavailable: 'Не удалось создать аккаунт с этой почтой.',

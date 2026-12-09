@@ -1,10 +1,9 @@
-pub const HELP: &str = "RemoteDesk agent\n  capabilities\n  check-session\n  displays\n  encoders\n  encode-benchmark\n  hardware-benchmark\n  tray [--seconds 1..10]\n  host [--display INDEX]\n  benchmark --display INDEX --seconds 1..10 --confirm-local-capture\n  pipeline-benchmark --display INDEX --seconds 1..10 --confirm-local-capture\n  pair --name NAME\n  identity\n  diagnostic --grant UUID --confirm-local-probe\n  forget --confirm-local-forget\nHost requires local approval for each session. No service or unattended access.";
+pub const HELP: &str = "RemoteDesk agent\n  check-session\n  displays\n  encoders\n  encode-benchmark\n  hardware-benchmark\n  tray [--seconds 1..10]\n  host [--display INDEX]\n  benchmark --display INDEX --seconds 1..10 --confirm-local-capture\n  pipeline-benchmark --display INDEX --seconds 1..10 --confirm-local-capture\n  pair --name NAME\n  identity\n  diagnostic --grant UUID --confirm-local-probe\n  forget --confirm-local-forget\nHost requires local approval for each session. No service or unattended access.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Host { display: usize },
     Help,
-    Capabilities,
     CheckSession,
     Displays,
     Encoders,
@@ -27,12 +26,6 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
                 return Err("unexpected arguments".into());
             }
             Ok(Command::Help)
-        }
-        Some("capabilities") => {
-            if args.next().is_some() {
-                return Err("unexpected arguments".into());
-            }
-            Ok(Command::Capabilities)
         }
         Some("check-session") => {
             if args.next().is_some() {

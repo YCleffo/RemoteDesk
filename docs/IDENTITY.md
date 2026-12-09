@@ -1,52 +1,31 @@
-# Identity and devices
+# Аккаунты, устройства и разрешения
 
-Local development only. No public registration, email verification, password reset, MFA,
-production TLS or multi-instance abuse protection has been implemented. Registration is
-enabled only in the explicitly enabled local-development server.
+Регистрация включена только в режиме разработки. Подтверждения почты, сброса пароля и MFA нет.
 
-- Accounts use normalized email and bcrypt cost 12 (12 characters minimum, 72 bytes maximum).
-- Authentication uses random 256-bit opaque tokens, SHA-256 token hashes in PostgreSQL,
-  HttpOnly/SameSite=Strict cookie, 24-hour absolute expiry. Logout atomically revokes the auth session, its unused enrollment codes and its unrevoked connection grants in one PostgreSQL transaction. Account registration and session creation commit atomically; session issuance is serialized per account and limited to 16 active sessions.
-- The mutation guard requires X-RemoteDesk-Request: 1 and rejects non-allowlisted Origin values.
-  No CORS is enabled. Cookies use Secure with the explicit LAN HTTPS proxy origin.
-  Secure is off in loopback HTTP development.
-- Enrollment codes are random 256-bit secrets, expire after 5 minutes, are single-use,
-  cancellable, invalidated on issuer logout/expiry, and must be transferred by the owner to their own device. Claim is atomic. A new code atomically replaces earlier unused codes issued by the same authentication session. Device names are limited to 128 UTF-8 bytes and reject control/format characters.
-- Claim returns a device identity secret once. Only its hash is stored. The Rust agent uses Windows Credential Manager to
-  store this secret. Manual pairing is documented in apps/agent-windows/README.md; no service is installed.
-- Device revocation disables its identity and all associated grants. The
-  desktop path checks the enrolled bearer on each control-plane request. It
-  does not yet implement asymmetric device keys or proof of possession.
-- A grant is an owner-scoped view/control intent bound to one browser login and
-  device, not sufficient authorization to capture. Diagnostic grants expire
-  after two minutes. Desktop grants have a 30-minute absolute limit and need
-  fresh local consent and a continuously renewed six-second lease. Logout,
-  expiry and device/grant revocation invalidate the live exchange.
-- Desktop audit metadata lives in the grant record: account, originating login,
-  device, scope, creation, consent, expiry and explicit termination reason when
-  reported. It does not contain SDP, credentials, screen pixels or input.
-- In-process global auth and claim rate limits and bounded password hashing concurrency
-  are basic local protection, not production anti-abuse infrastructure.
+- Аккаунт использует нормализованный email и bcrypt с параметром стоимости 12. Пароль не короче 12 символов и не длиннее 72 байт.
+- Сеанс входа действует 24 часа, на аккаунт допускается до 16 активных сеансов. Токены случайные 256-битные, в PostgreSQL хранятся их SHA-256-хеши. Браузер получает cookie с `HttpOnly` и `SameSite=Strict`, в LAN HTTPS также с `Secure`. Создание аккаунта и сеанса атомарно. Выход отзывает сеанс, выданные им неиспользованные коды и действующие разрешения в одной транзакции.
+- Код привязки — одноразовый случайный 256-битный секрет на 5 минут. Новый код заменяет неиспользованные коды от того же сеанса входа. Код можно отменить, выход или истечение сеанса его аннулируют. Привязка атомарна. Имя устройства не длиннее 128 байт UTF-8, управляющие символы и управляющие символы форматирования запрещены.
+- Ключ устройства возвращается только при привязке. На сервере остаётся хеш, агент хранит ключ в Windows Credential Manager. Отзыв устройства отключает ключ и все его разрешения. Каждый запрос агента проверяется, но доказательства владения отдельным асимметричным ключом нет.
+- Разрешение привязано к исходному сеансу входа и выбранному устройству. Диагностическое разрешение действует 2 минуты. Для рабочего стола нужны местное подтверждение и продление короткого допуска не дольше 6 с. Абсолютный срок сеанса — 30 мин. Запись хранит участников, тип доступа, время выдачи, подтверждения, истечения и известную причину завершения, но не SDP, секреты, кадры или ввод.
 
-## API (all /api/v1)
-| Method | Path | Purpose |
+## API
+
+Пути указаны относительно `/api/v1`. Изменяющие запросы требуют `X-RemoteDesk-Request: 1`, `Origin` проверяется по списку разрешённых адресов, CORS не включён. JSON строго проверяется, размер тела не более 8 КиБ. Выдача списков ограничена 200 строками, пагинации нет. Локальные лимиты входа и привязки не заменяют защиту публичного сервиса.
+
+| Метод | Путь | Действие |
 |---|---|---|
-| POST | /auth/register | Create local account, issue cookie |
-| POST | /auth/login | Authenticate |
-| GET | /auth/me | Current account |
-| POST | /auth/logout | Revoke session |
-| GET | /devices | Owner's devices and a short-lived host presence snapshot |
-| POST | /enrollments | Issue one-time code |
-| DELETE | /enrollments/{id} | Cancel unused code |
-| POST | /devices/claim | Claim code with name, return device token |
-| GET | /agent/me | Device identity via Bearer token |
-| DELETE | /devices/{id} | Revoke owned device |
-| GET | /grants | List owner's grant metadata |
-| POST | /grants | Create diagnostic intent |
-| DELETE | /grants/{id} | Revoke owned grant |
+| POST | `/auth/register` | Создать аккаунт и выдать cookie |
+| POST | `/auth/login` | Войти |
+| GET | `/auth/me` | Получить текущий аккаунт |
+| POST | `/auth/logout` | Отозвать сеанс входа |
+| GET | `/devices` | Устройства владельца и последние сведения о присутствии агента |
+| POST | `/enrollments` | Выдать код привязки |
+| DELETE | `/enrollments/{id}` | Отменить неиспользованный код |
+| POST | `/devices/claim` | Привязать устройство по коду и имени, получить ключ |
+| GET | `/agent/me` | Проверить учётные данные агента по Bearer-токену |
+| DELETE | `/devices/{id}` | Отозвать устройство владельца |
+| GET | `/grants` | Получить список разрешений владельца |
+| POST | `/grants` | Создать диагностическое разрешение |
+| DELETE | `/grants/{id}` | Отозвать разрешение |
 
-Mutation requests require the guard header. JSON bodies are strict and limited to 8 KiB.
-List endpoints are bounded to 200 rows; pagination and quotas are future work.
-Never expose this development API publicly.
-
-See [Network and signaling](NETWORK.md#attended-desktop) for desktop endpoints.
+См. [привязку Windows-агента](../apps/agent-windows/README.md#pairing-and-run) и [API удалённого рабочего стола](NETWORK.md#attended-desktop).

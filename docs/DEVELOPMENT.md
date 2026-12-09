@@ -1,95 +1,91 @@
-# Development
+# Запуск и проверка
 
-All commands are run from the repository root in PowerShell unless specified.
+Команды выполняются в PowerShell из корня репозитория, если не указано иначе. Первый запуск на одном ПК описан в [README](../README.md).
 
-## Start and stop
+## Локальный режим
 
-- `.\scripts\init-env.ps1` creates an ignored .env with a generated DB password.
-- `.\scripts\dev.ps1` starts PostgreSQL/API and runs Vite in the foreground.
-- `docker compose -p remotedesk config -q` validates the development configuration.
-- `Invoke-RestMethod http://127.0.0.1:8080/healthz` checks liveness.
-- Invoke-RestMethod http://127.0.0.1:8080/readyz checks database readiness.
-- `docker compose -p remotedesk down` stops the development services and retains data.
+`scripts/dev.ps1` создаёт недостающий `.env` с паролем PostgreSQL, собирает и запускает PostgreSQL и API в проекте Docker Compose `remotedesk`, устанавливает веб-зависимости и оставляет Vite в текущем терминале. Не удаляйте `.env` при перезапуске существующей базы.
 
-Vite uses API port 8080; custom ports require matching proxy configuration.
-No database port is published. Do not deploy the local HTTP stack publicly.
+| Адрес | Что проверять |
+|---|---|
+| [http://127.0.0.1:5173](http://127.0.0.1:5173) | Веб-интерфейс Vite |
+| [http://127.0.0.1:8080/healthz](http://127.0.0.1:8080/healthz) | HTTP-сервер отвечает |
+| [http://127.0.0.1:8080/readyz](http://127.0.0.1:8080/readyz) | API подключается к PostgreSQL |
+| [http://127.0.0.1:8080/api/v1/status](http://127.0.0.1:8080/api/v1/status) | `stage: desktop` и `remoteAccess: true` означают, что API поддерживает рабочий стол, но не подтверждают подключение агента |
 
-## Attended LAN acceptance
+Для проверки уже запущенного стека без создания аккаунтов выполните `.\scripts\smoke.ps1`. Штатный запуск рассчитан на порты `5173` и `8080`. Изменение `REMOTE_DESK_HTTP_PORT` само по себе не перенастраивает Vite, агент или проверочные скрипты.
 
-For a real phone or another machine, use HTTPS with a certificate trusted by
-both the browser and Windows. Use a dedicated owned Windows machine for the
-Host and a trusted LAN. The host and phone must resolve the certificate name
-and reach the LAN endpoint. Use the same `remotedesk` Compose project, not a
-second development database or test project. Decide when it is appropriate
-to switch the current stack; the overlay replaces its loopback API mapping.
+<a id="attended-lan-acceptance"></a>
 
-From the repository root, build the web assets and set the LAN configuration
-with your actual address and certificate directory. The address and name below
-are documentation examples, not live endpoints.
+## Запуск с телефона или другого компьютера
+
+В этом режиме веб-интерфейс и API доступны по одному HTTPS-адресу через Nginx. Нужны:
+
+- LAN-адрес компьютера **с Docker**. Windows-компьютер с агентом и телефон должны его достигать по сети. Для первичной проверки подключите их к одной доверенной сети без изоляции клиентов.
+- Имя для этого адреса, которое разрешается на Windows с агентом и на телефоне. В примере ниже `remotedesk.example.test` и IP условные. Подставьте свои значения.
+- Сертификат на это имя и приватный ключ в формате PEM. В выделенной папке вне репозитория файлы должны называться `fullchain.pem` и `privkey.pem`. Цепочке сертификатов должны доверять и браузер, и Windows с агентом. Сначала настройте доверие, не обходите предупреждение TLS.
+
+Если локальный режим уже запущен, завершите удалённый сеанс, закройте агент через **Exit RemoteDesk**, остановите Vite через `Ctrl+C` и выполните `docker compose -p remotedesk down` без `-v`. Затем соберите веб-интерфейс и запустите HTTPS на том же проекте и томе базы. Нужна версия Docker Compose, поддерживающая `!reset` в файлах конфигурации.
 
 ```powershell
+.\scripts\init-env.ps1
 Push-Location apps/web
-npm ci
-npm run build
-Pop-Location
+try {
+    npm.cmd ci
+    if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }
+    npm.cmd run build
+    if ($LASTEXITCODE -ne 0) { throw 'Web build failed' }
+} finally { Pop-Location }
+
 $env:REMOTEDESK_LAN_IP = '192.0.2.10'
 $env:REMOTEDESK_HTTPS_ORIGIN = 'https://remotedesk.example.test:8443'
 $env:REMOTEDESK_TLS_DIR = 'C:/path/to/lan-certificate'
+
 docker compose -p remotedesk -f compose.yaml -f compose.lan.yaml config -q
-docker compose -p remotedesk -f compose.yaml -f compose.lan.yaml up -d --build --wait
+if ($LASTEXITCODE -ne 0) { throw 'Invalid LAN Compose configuration' }
+docker compose -p remotedesk -f compose.yaml -f compose.lan.yaml up -d --build --wait --wait-timeout 90
 ```
 
-The certificate directory must contain `fullchain.pem` and `privkey.pem` and
-must stay outside source control. For a port other than 8443, also set
-`REMOTEDESK_HTTPS_PORT` and use that port in the origin. Use the HTTPS page
-directly, not the Vite development server, in this mode. The overlay exposes
-only the configured HTTPS bind. Do not forward its port to the public Internet.
+При другом порте задайте `REMOTEDESK_HTTPS_PORT` и укажите тот же порт в `REMOTEDESK_HTTPS_ORIGIN`. Адрес указывается без пути и завершающего `/`. Через LAN опубликован только Nginx. API и PostgreSQL не имеют собственных опубликованных портов. Порт Nginx не пробрасывайте в интернет.
 
-On the Windows Host, set `REMOTEDESK_ORIGIN` to the same HTTPS origin in the
-console used for pairing and launching the Host. Local HTTP and each HTTPS
-origin use separate Windows Credential Manager entries. Follow the pairing and
-connection instructions in the [Windows agent README](../apps/agent-windows/README.md).
-On the phone, open the site in a regular browser, select the Host, approve on
-Windows, and verify that tapping, dragging, scrolling and text change a benign
-application such as Notepad. Check view-only and revocation with fresh sessions.
-[Network and signaling](NETWORK.md#attended-desktop) explains forced TURN.
+1. Проверьте адрес из `REMOTEDESK_HTTPS_ORIGIN` в браузере телефона. Путь `/api/v1/status` на том же адресе должен вернуть `stage: desktop` и `remoteAccess: true`. Не используйте Vite на `:5173` или локальный `:8080` для этой проверки.
+2. На Windows с агентом из **того же окна PowerShell**, где будете выполнять `pair` и запускать агент, задайте адрес из предыдущего шага.
 
-To stop LAN mode without deleting data, use the same two `-f` arguments with
-`down` and no `-v`. To switch back to loopback development, run `scripts/dev.ps1`.
+   ```powershell
+   $env:REMOTEDESK_ORIGIN = 'https://remotedesk.example.test:8443'
+   ```
 
-## Build and tests
+3. Войдите по HTTPS, создайте **Код привязки** и выполните [привязку и запуск агента](../apps/agent-windows/README.md#pairing-and-run). Запись Windows Credential Manager для HTTPS не совпадает с локальной записью HTTP, даже если используется та же база.
+4. С телефона запросите подключение и подтвердите его у компьютера. В режиме **Просмотр и управление** проверьте касание, прокрутку и ввод в Блокноте. В отдельном сеансе **Только просмотр** убедитесь, что ввод не доходит. Чтобы проверить отзыв, во второй вкладке отзовите активное разрешение в **Устройствах → Разрешения на подключение** и убедитесь, что сеанс прекратился. Для проверки ретрансляции нужен [отдельный TURN](NETWORK.md#turn).
 
-| Component | Command |
+Чтобы остановить HTTPS-режим, завершите сеанс и закройте агент через **Exit RemoteDesk**. Выполните команду из окна PowerShell, где заданы переменные. Не добавляйте `-v`.
+
+```powershell
+docker compose -p remotedesk -f compose.yaml -f compose.lan.yaml down
+```
+
+После остановки можно вернуться к `.\scripts\dev.ps1`. На агенте удалите переменную `REMOTEDESK_ORIGIN` из текущего окна (`Remove-Item Env:REMOTEDESK_ORIGIN`), если она была задана для HTTPS.
+
+## Если не запускается
+
+| Симптом | Что проверить |
 |---|---|
-| Available local checks | `.\scripts\check.ps1` |
-| Local API readiness and anonymous access smoke | scripts/smoke.ps1 |
-| Mutating HTTP integration and TURN lab | Isolated GitHub Actions runners only |
-| Chromium/native WebRTC interop | .\scripts\test-browser-native.ps1 |
-| Synthetic H.264 WebRTC video decode | .\scripts\test-browser-native.ps1 -Video |
-| Windows Rust setup | `.\scripts\setup-agent.ps1` |
-| Windows Rust checks | `.\scripts\check-agent.ps1` |
+| Docker или API не стартует | Запущен ли Docker Desktop в режиме Linux-контейнеров. Выполните `docker compose -p remotedesk ps -a` и `docker compose -p remotedesk logs --tail 80 server db`. Проверьте, свободен ли `:8080` в локальном режиме. Не удаляйте том или `.env` для диагностики. Для LAN указывайте те же `-f` и переменные, что при запуске. |
+| API готов, но страница не открывается | Локально проверьте вывод Vite и `:5173`. В LAN проверьте наличие `apps/web/dist`, разрешение имени в LAN-адрес, доступность HTTPS-порта и доверие к сертификату. Ответ `421` означает, что адрес запроса не совпал с `REMOTEDESK_HTTPS_ORIGIN`. |
+| Код привязки отклонён | Создайте новый код в той же версии сайта, к которой подключён агент. Код одноразовый, живёт 5 минут и недействителен после выхода из выдавшего его сеанса. Если агент уже привязан, сначала прочитайте [как сменить привязку](../apps/agent-windows/README.md#pairing-and-run). |
+| Устройство есть, но агент не в сети | Обычная команда `tray` не принимает запросы. Проверьте `identity`, адрес API, режим `host` и состояние Windows через `check-session`, затем нажмите **Обновить**. Нужен разблокированный локальный рабочий стол, не сеанс RDP. |
+| Нет видео или управления | Подтвердите запрос в меню трея, выберите неповёрнутый SDR-монитор и при необходимости нажмите **Запустить видео**. Для ввода нужны разрешение **Просмотр и управление** и обычное окно без повышения прав. Если запрос подтверждён, но соединение не устанавливается, проверьте доступность прямого WebRTC или настройку TURN. |
 
-For individual Go checks in apps/server: `go test -race ./...`, `go vet ./...`,
-`go build ./cmd/server`. For web checks in apps/web: `npm ci`,
-`npm run check`, `npm test`, `npm run build`.
-Use the locked Rust workspace from the repository root and dot-source
-`.\scripts\agent-env.ps1` for the project-local toolchain.
+## Проверки разработки
 
-The Go Dockerfile has separate server/netprobe targets and shares BuildKit
-module layer and compilation cache. Module checksums remain enforced.
-Local development uses only the persistent remotedesk Compose project. Run scripts/smoke.ps1 against the existing stack; it does not create users, devices, or Docker resources. Mutating integration and TURN lab tests run only on isolated CI runners. Never prune global Docker resources.
+| Задача | Команда |
+|---|---|
+| Конфигурация Compose без вывода секретов | `docker compose -p remotedesk config -q` |
+| Основные проверки сборки | `.\scripts\check.ps1` |
+| Проверки Rust | `.\scripts\check-agent.ps1` |
+| Проверка запущенного локального API только на чтение | `.\scripts\smoke.ps1` |
+| WebRTC браузер ↔ агент, синтетические данные | `.\scripts\test-browser-native.ps1` или `.\scripts\test-browser-native.ps1 -Video` |
 
-CI defines independent Go, Web, Rust, HTTP integration and network jobs.
-Local runs do not deploy or push code.
+Для Go без Docker нужны Go 1.25+ и рабочий каталог `apps/server`. В нём доступны `go vet ./...`, `go test -race ./...`, `go build ./cmd/server`. Для веб-клиента выполните из `apps/web`: `npm.cmd ci`, `npm.cmd run check`, `npm.cmd test`, `npm.cmd run build`. Для ручных команд Cargo подгрузите локальное окружение через `. .\scripts\agent-env.ps1`.
 
-For the optional built web Chromium fixture, run npm run build in apps/web, then node tests/pwa-browser.test.mjs from the repository root. See [Web and PWA](WEB.md).
-
-Use scripts/build-native.ps1 to build the Windows Tauri viewer and
-scripts/run-native.ps1 after starting the local web/API stack.
-See [Native Windows viewer](../apps/native/README.md) for requirements
-and the optional isolated WebView2 fixture.
-
-Use scripts/build-agent.ps1 for the Windows agent and `scripts/run-agent.ps1
--AttendedHost -Display 0` to launch the paired Host manually. Without
-`-AttendedHost`, it launches only the local status tray. The `check-session`
-command checks console state without accessing screen pixels or credentials.
+Локально используется только один постоянный Compose-проект `remotedesk`. Автоматические HTTP-тесты с записью в БД и лаборатория TURN выполняются только на изолированных раннерах CI. См. [список тестов](../tests/README.md).

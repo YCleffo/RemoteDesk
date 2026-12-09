@@ -1,4 +1,5 @@
-import { DiagnosticHttpError, pause, retryDelay } from './network-retry'
+import { DiagnosticHttpError, retryDelay } from './network-retry'
+import { abortableDelay } from './abortable-delay'
 
 const PROBE = 'remotedesk-network-probe-v1'
 const ACK = 'remotedesk-network-probe-ack-v1'
@@ -92,13 +93,13 @@ async function waitAnswer(path: string, signal: AbortSignal, onPhase: (phase: Pr
       onPhase('awaiting-approval')
       if (exchange?.answer) return exchange.answer
       // Protect against rapid empty replies from an intermediary.
-      await pause(250, signal)
+      await abortableDelay(250, signal)
     } catch (error) {
       if (signal.aborted || ++totalRetries > 3) throw error
       const delay = retryDelay(error, ++failures)
       if (delay === undefined) throw error
       onPhase('retrying-signaling')
-      await pause(delay, signal)
+      await abortableDelay(delay, signal)
     }
   }
   throw signal.reason

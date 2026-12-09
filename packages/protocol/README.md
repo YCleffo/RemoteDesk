@@ -1,28 +1,18 @@
-# Protocol
+# Контракты протокола
 
-The v1 namespace contains the protobuf capability envelope and shared data
-offer validation fixtures. The capability envelope is a schema only; generated
-Go/Rust/TypeScript bindings and production transport framing are not configured.
+Здесь описан рабочий протокол передачи ввода между браузером и агентом Windows. При изменении контракта обновляйте обе реализации и их тесты.
 
-Data offer metadata and receiver lifecycle are defined in
-[Files and clipboard](../../docs/DATA.md). The JSON fixtures in
-v1/data-offers.json are synthetic test inputs, not a deployed wire format.
-Protocol changes require matching tests for every supported implementation.
+## Ввод рабочего стола v1
 
-## Desktop input v1
+`desktop-input-v1` — надёжный упорядоченный WebRTC DataChannel, доступный только в подтверждённом сеансе управления. Каждое сообщение — строго проверяемый текстовый JSON-объект до 256 байт с полем `t`.
 
-`desktop-input-v1` is an ordered, reliable WebRTC DataChannel negotiated only
-for an approved control session. Every text message is a strict JSON object
-up to 256 bytes, with discriminator `t`.
-
-| t | Fields |
+| `t` | Поля |
 |---|---|
-| `move` | `x`, `y` normalized as integers 0–65,535 within the shared display |
-| `button` | `button` 0/1/2 for left/middle/right and `down` boolean |
-| `wheel` | `x`, `y` signed steps from -4 to 4 |
-| `key` | `code` from the shared browser `KeyboardEvent.code` allowlist and `down` boolean |
-| `text` | `text` without control characters, up to 48 UTF-16 code units |
-| `release` | No fields; release input held by this session |
+| `move` | `x`, `y`: целые координаты 0–65 535 в пределах общего экрана. |
+| `button` | `button`: 0, 1 или 2 для левой, средней или правой кнопки. `down`: логическое значение. |
+| `wheel` | `x`, `y`: шаги от −4 до 4. |
+| `key` | `code`: допустимое значение браузерного `KeyboardEvent.code`. `down`: логическое значение. |
+| `text` | `text`: до 48 кодовых единиц UTF-16, без управляющих символов. |
+| `release` | Без дополнительных полей, отпускает удерживаемые сеансом кнопки и клавиши. |
 
-The channel transports input only. It cannot grant capabilities or renew
-the desktop lease. See [Network and signaling](../../docs/NETWORK.md#attended-desktop).
+Канал не выдаёт разрешение и не продлевает срок сеанса. См. [сетевой контракт](../../docs/NETWORK.md#attended-desktop).

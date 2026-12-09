@@ -1,45 +1,20 @@
-# Tests
+# Проверки
 
-Unit tests live beside source.
+Модульные тесты находятся рядом с кодом. Команды для сборки и проверки локального запуска перечислены в [инструкции по разработке](../docs/DEVELOPMENT.md#проверки-разработки).
 
-- identity.test.mjs: HTTP integration against disposable PostgreSQL/API,
-  including enrollment, diagnostic and desktop signaling, role and scope
-  enforcement, approval, replay and revocation.
-  Run only on the isolated GitHub Actions runner.
-- Network integration: Pion and Coturn in an internal Docker network.
-  Run only on the isolated GitHub Actions runner.
+| Команда из корня | Что проверяет |
+|---|---|
+| `.\scripts\smoke.ps1` | Готовность запущенного локального API и отказ анонимным запросам, без записи в БД и создания Docker-ресурсов. |
+| `node tests/local-readonly-load.mjs` | 80 запросов GET к `127.0.0.1:8080` с 8 параллельными исполнителями и тайм-аутами. Коды, заголовки, стадия API и задержки. Не проверяет нагрузку на медиа. |
+| `.\scripts\test-browser-native.ps1` | Фиксированное сообщение WebRTC между Chromium и тестовым пиром Rust. |
+| `.\scripts\test-browser-native.ps1 -Video` | Декодирование минимум 15 кадров синтетического H.264 1280×720, прямой ICE и разбор синтетического ввода. |
+| `node tests/pwa-browser.test.mjs` | [Собранный веб-клиент](../docs/WEB.md#проверки): размеры окна, вход, режим просмотра, статистика и страница без сети. |
+| `node tests/native-shell.test.mjs` | [Собранные веб-клиент и Windows-оболочка](../apps/native/README.md#границы-и-проверка): проверка API и запуск WebView2. |
 
-Do not target a production or normal development database with integration tests.
-The optional browser-native.test.mjs fixture uses one bounded headless browser with a unique temporary profile and the native Rust test peer. Run scripts/test-browser-native.ps1 on Windows. The fixture is independent of identity and closes its own browser and temporary resources. Normal unit tests do not launch browsers.
+Браузерные проверки Windows используют собственные временные профили и ограничены по времени. При необходимости задайте `REMOTEDESK_TEST_BROWSER` с путём к Edge или Chrome. Перед первой проверкой WebRTC можно собрать тестовый пир через `cargo test -p remotedesk-agent --locked --no-run` после загрузки `. .\scripts\agent-env.ps1`. Для видео Chromium должен поддерживать H.264 constrained baseline и packetization mode 1. Ни одна синтетическая проверка не читает настоящий экран и не вызывает ввод Windows.
 
-The same fixture supports scripts/test-browser-native.ps1 -Video for
-synthetic BGRA-to-H.264 video and an input packet over WebRTC. It checks
-the selected direct candidate pair and browser-decoded frame dimensions,
-and parses the input on the Rust side. It does not capture a screen or call
-Windows input APIs. On a cold toolchain, prebuild with
-`cargo test -p remotedesk-agent --locked --no-run` before the bounded fixture.
+`npm.cmd test` в `apps/web` включает симуляцию service worker и тесты локальных инструментов без доступа к реальному буферу обмена. Тесты таймера используют имитацию времени и проверяют фиксированные аргументы, не выполняя команду питания.
 
-The shared data contract uses packages/protocol/v1/data-offers.json.
-Run cargo test -p remotedesk-data-contract --locked and apps/web npm test
-for metadata and lifecycle checks. All payloads are synthetic.
+**Только на изолированных раннерах CI** запускаются `identity.test.mjs`, `security.test.mjs`, `operations.test.mjs` и лаборатория Pion/Coturn. Они используют отдельные БД и API для проверки привязки, согласия, отзыва, HTTP-ограничений и отказа БД или отдельную сеть для ICE/TURN. Не запускайте их против обычной локальной или рабочей базы и не создавайте второй Docker-проект на ПК разработчика.
 
-The web npm test command includes tests/pwa.test.mjs for simulated service worker behavior. The optional tests/pwa-browser.test.mjs fixture uses an isolated Windows Chromium profile and the production build. See docs/WEB.md.
-
-The CI compose job also runs tests/security.test.mjs and
-tests/operations.test.mjs. They check HTTP headers, Host and body limits,
-runtime container restrictions, disabled production startup and database
-outage/recovery using only the disposable integration project. The operations
-fixture must never target a running development or production database.
-
-The optional tests/native-shell.test.mjs fixture uses the built Windows viewer, an anonymous loopback HTTP server on port 5173 and an isolated WebView2 profile. Build native and web first. See apps/native/README.md.
-
-The Windows agent hardware-benchmark command uses generated NV12 frames only; it requires a supported H.264 hardware MFT and is an optional local diagnostic, not a mandatory CI test. Run it with a bounded external process timeout. It checks sample counts, Annex B structure and IDR presence, not decoded video quality.
-
-The data-contract reader tests create an exclusive synthetic temporary file, verify it without modifying it, and remove only their own fixture. apps/web/src/local-data.test.ts verifies local hashing, UTF-8 validation, cancellation and concurrency; no real clipboard contents are accessed.
-
-viewer-practice.test.ts checks local-only pointer coordinate behavior. The
-bounded pwa-browser.test.mjs fixture verifies Viewer layout, practice mode,
-device selection without mutation, and an explicit view-only request and
-cancellation against a synthetic API.
-
-Run node tests/local-readonly-load.mjs for the bounded 80-request read-only smoke load against the persistent loopback stack. Power scheduler unit tests use injected Instant values and verify fixed local argument selection; they never execute a power action. The bounded tray mode does not expose scheduling.
+Для проверки настоящего рабочего стола и телефона используйте [ручной сценарий LAN](../docs/DEVELOPMENT.md#attended-lan-acceptance).

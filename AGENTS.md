@@ -1,40 +1,44 @@
-# RemoteDesk — repository instructions
+# RemoteDesk — правила репозитория
 
-## Product and architecture
-- Browser-first remote desktop: Vue 3 + TypeScript + Vite + Pinia; Go/Chi backend; Rust Windows agent; PostgreSQL; WebRTC/ICE/STUN/TURN using Pion where appropriate.
-- Keep the browser usable without installing a viewer. Native Tauri clients reuse contracts and UI after the web path works.
-- No VNC, parallel legacy implementations, duplicate APIs or placeholder working features. Extend existing modules rather than introducing competing abstractions.
-- Read README.md and relevant docs/ before changes. Inspect the actual code and current Git status rather than assuming a clean tree.
-- Separate account/device identity, signaling, media, control, capture, encoding, session management and service/worker IPC. Do not mix transport with domain logic.
-- Direct ICE first, then authenticated TURN UDP/TCP/TLS. WSS fallback is separate, not a transparent WebRTC replacement. Never promise universal connectivity.
+## Продукт и архитектура
 
-## Security
-- Every device is explicitly enrolled by its owner. Authenticate every protected operation and enforce ownership, current authorization, expiry and revocation server-side. Fail closed.
-- Before desktop access, require authenticated device participation and explicit local consent or a separately configured, revocable owner-authorized unattended policy. No implicit capture, hidden persistence, privilege escalation or security bypass.
-- Use TLS in production; keep local HTTP bound to loopback. Never publish unauthenticated relay, database or debug endpoints.
-- Use standard cryptography and OS-protected credential storage. No secrets in code, CLI arguments for user tokens, commits, logs or diagnostic output.
-- Enforce bounded request sizes, concurrency, queues, deadlines and resource quotas. Release sockets, timers, COM/D3D resources and peer connections on every exit path.
-- Do not store screen content, clipboard content, SDP or ICE metadata beyond functional need. Do not log session credentials or private payloads.
-- Validate file paths and transfer permissions. Design service/worker IPC with explicit ACLs and least privilege.
+- Основной клиент удалённого рабочего стола работает в браузере. Стек: Vue 3, TypeScript, Vite, Pinia, сервер Go/Chi, агент Windows на Rust, PostgreSQL и WebRTC/ICE/STUN/TURN с Pion там, где он нужен.
+- Браузер не требует установки программы просмотра. Нативные Tauri-клиенты переиспользуют контракты и интерфейс после проверки браузерного сценария.
+- Не добавляйте VNC, параллельные устаревшие реализации, дублирующие API или заглушки, выдаваемые за рабочие функции. Расширяйте существующие модули.
+- Перед изменениями прочитайте README.md и относящиеся к задаче документы в `docs/`. Проверьте исходный код и статус Git.
+- Разделяйте идентификацию аккаунта и устройства, сигналинг, медиа, ввод, захват, кодирование, управление сеансами и IPC между службой и рабочим процессом. Не смешивайте транспорт и прикладную логику.
+- Сначала прямой ICE, затем аутентифицированный TURN/UDP, TCP или TLS. WSS — отдельный запасной транспорт, не прозрачная замена WebRTC. Не обещайте соединение в любой сети.
 
-## Implementation and quality
-- Keep modules cohesive, typed contracts explicit, naming consistent and dependencies minimal. No dead code, unused scaffolding, temporary compatibility layers or duplicated logic.
-- Maintain backward-compatible database migrations and protocol versions. Never silently rewrite applied migrations. Test schema constraints, transaction rollback, races, authorization and expiry.
-- Web: responsive mobile-first UI, accessible keyboard and touch interactions, clear loading/empty/error states, real server state, no fake statuses.
-- Go: context cancellation, explicit timeouts, parameterized SQL, structured non-sensitive errors; gofmt, go vet, go test -race and build.
-- Rust: cargo fmt, clippy -D warnings, cargo test --locked and build --locked; document unsafe invariants and test cleanup.
-- Web: npm ci, typecheck, unit tests and production build. Use pinned lockfiles. Run targeted integration tests for affected boundaries.
-- Keep CI jobs independent where possible. Do not weaken tests or skip failures to obtain green CI.
-- Put integration tests in tests/ and unit tests near code. No scratch scripts or generated test reports in repository root.
-- Never run unbounded browser tests. Close only browsers/processes/containers created by the current task.
-- Local Docker uses exactly one persistent Compose project, remotedesk. Never launch disposable Docker test projects on the development PC. Use read-only smoke checks against the running stack; never seed test accounts into its database. Mutating integration and TURN lab tests run only on isolated CI runners.
-- Do not touch other repositories, global Docker resources, user databases or global system settings. Never prune globally.
-- Do not commit, push, deploy, install system services or modify global tools unless requested. Preserve unrelated user edits.
-- Verify changes with actual commands and distinguish executed checks from skipped/unverified checks in the response.
+## Безопасность
 
-## Documentation
-- Keep only current, practical documentation: architecture, contracts/API, security model, configuration, local development, tests, deployment and operational runbooks.
-- Update existing documents when behavior changes; do not create duplicate historical documents or per-task implementation reports.
-- No audit diaries, AI/assistant attribution, generated progress logs, copied conversations, claims of completion, or artificial reports in the repository.
-- State real prerequisites, supported platforms, limitations and commands. Do not claim features that are not implemented. Roadmap describes planned capabilities, not a changelog.
-- Use AGENTS.md as the single repository-wide engineering instruction file; add scoped instructions only when needed.
+- Каждое устройство явно привязывает владелец. На сервере проверяйте подлинность, владельца, текущее разрешение, срок действия и отзыв для каждой защищённой операции. При невозможности проверки отказывайте.
+- До доступа к рабочему столу требуется аутентифицированное участие устройства и явное локальное согласие или отдельно настроенный владельцем отзывной режим без присутствия. Не добавляйте неявный захват, скрытое закрепление, повышение привилегий или обход защиты.
+- В рабочем развёртывании используйте TLS. Локальный HTTP слушает только loopback. Не публикуйте БД, отладочные точки или ретранслятор без аутентификации.
+- Используйте стандартную криптографию и защищённое хранилище ОС. Не помещайте секреты в код, коммиты, логи и диагностику. Не передавайте токены пользователя через аргументы CLI.
+- Ограничивайте размер запросов, параллелизм, очереди, сроки и ресурсы. На каждом пути выхода освобождайте сокеты, таймеры, COM/D3D-ресурсы и соединения.
+- Не храните снимки экрана, буфер обмена, SDP и метаданные ICE дольше, чем нужно для работы. Не журналируйте учётные данные сеанса и приватные данные.
+- Проверяйте пути и права передачи файлов. Для IPC службы и рабочего процесса используйте явные ACL и минимальные привилегии.
+
+## Реализация и проверки
+
+- Держите модули цельными, контракты явно типизированными, имена согласованными и зависимости минимальными. Не оставляйте мёртвый код, неиспользуемый каркас, временные слои совместимости и дублирование.
+- Сохраняйте совместимость миграций БД и версий протокола. Не переписывайте применённые миграции. Проверяйте ограничения схемы, откат транзакций, гонки, авторизацию и истечение разрешений.
+- Веб: адаптивный интерфейс с приоритетом мобильных устройств, доступное управление с клавиатуры и касанием, понятные состояния загрузки, отсутствия данных и ошибок, достоверное состояние сервера.
+- Go: отмена через контекст, явные тайм-ауты, параметризованный SQL, структурированные ошибки без приватных данных. Проверки: gofmt, go vet, go test -race и сборка.
+- Rust: cargo fmt, clippy с `-D warnings`, cargo test --locked и сборка с `--locked`. Описывайте инварианты `unsafe` и тестируйте освобождение ресурсов.
+- Веб-проверки: npm ci, проверка типов, модульные тесты и целевая сборка. Используйте закреплённые lock-файлы и целевые интеграционные проверки затронутых границ.
+- По возможности делайте задачи CI независимыми. Не ослабляйте и не пропускайте тесты ради успешного статуса CI.
+- Интеграционные тесты размещайте в `tests/`, модульные — рядом с кодом. Не оставляйте черновые скрипты и сгенерированные отчёты в корне.
+- У браузерных тестов должен быть тайм-аут. Закрывайте только браузеры, процессы и контейнеры, запущенные в рамках текущей задачи.
+- Локально используйте один постоянный Compose-проект `remotedesk`. Не поднимайте одноразовые Docker-проекты на ПК разработчика. На запущенном стеке выполняйте только проверки на чтение, не создавайте тестовые аккаунты. Интеграционные проверки с записью и лаборатория TURN запускаются только на изолированных раннерах CI.
+- Не меняйте другие репозитории, глобальные ресурсы Docker, пользовательские базы или системные настройки. Не запускайте глобальную очистку Docker.
+- Без запроса не коммитьте, не отправляйте изменения, не развёртывайте приложение, не устанавливайте системные службы и не меняйте глобальные инструменты. Сохраняйте чужие правки.
+- Проверяйте изменения реальными командами и сообщайте отдельно, что выполнено, а что пропущено или осталось неподтверждённым.
+
+## Документация
+
+- Оставляйте только актуальные практические сведения об архитектуре, контрактах/API, защите, настройках, локальной разработке, тестах, развёртывании и эксплуатации.
+- При изменении поведения обновляйте существующие документы. Не создавайте дублирующие исторические документы и отчёты по отдельным задачам.
+- Не добавляйте дневники аудита, упоминания ИИ или ассистента, журналы работы, копии переписки, формальные заявления о завершении и искусственные отчёты.
+- Указывайте реальные требования, поддерживаемые платформы, ограничения и команды. Не выдавайте планы за реализованные функции. Дорожная карта содержит планы, а не историю изменений.
+- `AGENTS.md` — единый файл общих правил репозитория. Добавляйте правила для отдельных каталогов, только если они действительно нужны.

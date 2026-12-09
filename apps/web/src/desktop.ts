@@ -1,5 +1,6 @@
 import { ApiError, request } from './identity'
 import { desktopStatsSampler, type DesktopStats } from './desktop-stats'
+import { abortableDelay } from './abortable-delay'
 
 export type Scope = 'view' | 'control'
 export type Phase = 'preparing' | 'awaiting-approval' | 'connecting' | 'active' | 'recovering'
@@ -11,15 +12,6 @@ type SignalCandidate = { candidate: string; sdpMid: string; sdpMLineIndex: numbe
 type Snapshot = { id: string; scope: Scope; phase: Phase; answer?: string; candidates?: SignalCandidate[]; leaseMs?: number }
 type Hooks = { phase: (phase: Phase) => void; video: (stream: MediaStream) => void; stats: (stats: DesktopStats | null) => void }
 const maxCandidates = 32
-
-function pause(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.reject(signal.reason)
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve() }, ms)
-    const abort = () => { clearTimeout(timer); reject(signal.reason) }
-    signal.addEventListener('abort', abort, { once: true })
-  })
-}
 
 export function startDesktop(deviceId: string, scope: Scope, forceRelay: boolean, hooks: Hooks) {
   const stop = new AbortController()
@@ -118,7 +110,7 @@ export function startDesktop(deviceId: string, scope: Scope, forceRelay: boolean
       } catch (err) {
         if (signal.aborted || (err instanceof ApiError && ![429, 502, 503, 504].includes(err.status))) throw err
         if (currentPhase !== 'awaiting-approval') setPhase('recovering')
-        await pause(300, signal)
+        await abortableDelay(300, signal)
         continue
       }
       if (reply.id !== id || reply.scope !== scope) throw new Error('invalid_session')
@@ -140,7 +132,7 @@ export function startDesktop(deviceId: string, scope: Scope, forceRelay: boolean
         : reply.phase === 'awaiting-approval' ? 'awaiting-approval' : 'connecting'
       setPhase(next)
       if (next === 'active') stats.sample()
-      await pause(local.length ? 30 : next === 'active' || next === 'recovering' ? 750 : 300, signal)
+      await abortableDelay(local.length ? 30 : next === 'active' || next === 'recovering' ? 750 : 300, signal)
     }
   })().finally(() => {
     close()

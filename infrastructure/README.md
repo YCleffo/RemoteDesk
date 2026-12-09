@@ -1,14 +1,7 @@
-# Infrastructure
+# Инфраструктура
 
-The root Compose file runs local PostgreSQL 18 with persistent storage
-and the Go API on host loopback. Database credentials are generated
-locally and the database port is not published.
+- `compose.yaml` в корне запускает PostgreSQL с постоянным томом и API на loopback. Порт базы не публикуется.
+- `compose.lan.yaml` добавляет Nginx с доверенным HTTPS в том же проекте. Публикуется только HTTPS, без прямого доступа к API и БД. См. [настройку LAN](../docs/DEVELOPMENT.md#attended-lan-acceptance).
+- `network/compose.yaml` предназначен только для изолированной проверки в CI. Coturn и Pion используют внутреннюю сеть, временный секрет и временный CA, без открытых портов на хосте. См. [описание сетевых тестов](../docs/NETWORK.md#что-проверяют-автоматические-тесты).
 
-The network lab in network/compose.yaml runs a separate internal
-Docker network with Coturn and the Pion netprobe. It has no published
-ports, uses temporary authenticated TURN credentials, and generates
-a private lab CA and server certificate for TURN/TLS on container port 443.
-The test runner removes the key and CA volumes when finished.
-
-See [development](../docs/DEVELOPMENT.md) and [network](../docs/NETWORK.md).
-Neither configuration is intended for public production deployment.
+Ни одна из конфигураций не предназначена для публичного запуска.

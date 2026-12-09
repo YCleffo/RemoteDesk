@@ -2,12 +2,11 @@ import { defineStore } from 'pinia'
 import { parseStatus, type ServerStatus } from './status'
 
 export const useStatusStore = defineStore('status', {
-  state: () => ({ status: null as ServerStatus | null, loading: false, error: '' }),
+  state: () => ({ status: null as ServerStatus | null, loading: false }),
   actions: {
     async refresh() {
       if (this.loading) return
       this.loading = true
-      this.error = ''
       this.status = null
       try {
         const response = await fetch('/api/v1/status', {
@@ -16,7 +15,7 @@ export const useStatusStore = defineStore('status', {
         if (!response.ok) throw new Error('HTTP ' + response.status)
         this.status = parseStatus(await response.json())
       } catch {
-        this.error = 'Сервер недоступен или вернул несовместимый ответ.'
+        this.status = null
       } finally {
         this.loading = false
       }

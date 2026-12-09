@@ -1,3 +1,3 @@
 [workspace]
-members = ["apps/agent-windows", "crates/data-contract", "apps/native"]
+members = ["apps/agent-windows", "apps/native"]
 resolver = "2"

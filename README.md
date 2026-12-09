@@ -1,54 +1,43 @@
 # RemoteDesk
 
-Browser-first remote desktop for explicitly enrolled, owner-authorized computers.
+Удалённый рабочий стол в браузере. Подключиться можно только к привязанному компьютеру с Windows, если владелец подтвердит запрос на самом компьютере. Устанавливать приложение для просмотра не нужно.
 
-## Local development
+## Первый запуск на одном компьютере
 
-RemoteDesk has an attended browser-to-Windows session path. An enrolled Windows
-Host waits in the tray. Its owner explicitly permits viewing or viewing and
-control for each session. The browser receives an H.264 screen track over
-WebRTC. No viewer installation, Windows service, or unattended mode is part
-of this development setup. The project is not for public deployment.
+1. Подготовьте Windows x64, запущенный Docker Desktop в режиме Linux-контейнеров, Node.js 24 LTS с npm, Visual Studio C++ Build Tools и Windows SDK.
+2. В PowerShell из корня репозитория запустите веб-интерфейс и API. Не закрывайте этот терминал.
 
-### Requirements
-- Docker Desktop in Linux container mode, Git and Node.js 24 LTS with npm.
-- Go 1.25+ is optional for native Go development.
-- Windows x64, Visual Studio C++ Build Tools, Windows SDK and Rust MSVC
-  are required to build the Windows agent.
+   ```powershell
+   .\scripts\dev.ps1
+   ```
 
-From PowerShell at the repository root:
+3. Откройте [http://127.0.0.1:5173](http://127.0.0.1:5173). Нажмите **Регистрация**, создайте аккаунт и перейдите в **Устройства**.
+4. Во втором окне PowerShell, открытом в том же каталоге без прав администратора, соберите агент.
 
-```powershell
-.\scripts\dev.ps1
-```
+   ```powershell
+   .\scripts\setup-agent.ps1
+   .\scripts\build-agent.ps1
+   ```
 
-Open http://localhost:5173. API: http://127.0.0.1:8080/healthz.
-Stop the development stack with `docker compose down`; database data is retained.
+5. В браузере нажмите **Код привязки**. Сразу запустите `pair`, введите код в скрытом запросе терминала, затем выполните оставшиеся команды. Код действует 5 минут. Вместо `0` укажите индекс нужного монитора из вывода `displays`.
 
-Generate an enrollment code from **Устройства** and run these commands in an
-unlocked, non-elevated Windows console after [building the agent](apps/agent-windows/README.md):
+   ```powershell
+   .\target\debug\remotedesk-agent.exe pair --name My-PC
+   .\target\debug\remotedesk-agent.exe displays
+   .\scripts\run-agent.ps1 -AttendedHost -Display 0
+   ```
 
-```powershell
-.\target\debug\remotedesk-agent.exe pair --name My-PC
-.\target\debug\remotedesk-agent.exe host --display 0
-```
+6. В **Устройствах** нажмите **Открыть рабочий стол**. Выберите **Только просмотр** или **Просмотр и управление**, затем нажмите **Подключиться**. На Windows откройте меню значка RemoteDesk рядом с часами и разрешите запрошенный режим. Значок может быть в меню скрытых значков.
 
-In the browser, open the registered device, choose view-only or control, and
-select **Подключиться**. Approve the request from the Windows tray. The browser
-or tray can stop the session. For a phone or another computer, use the
-[trusted LAN HTTPS setup](docs/DEVELOPMENT.md#attended-lan-acceptance).
+Для остановки сеанса нажмите **Завершить сеанс** в браузере или **Stop remote session** в Windows. Чтобы выключить всё, выберите **Exit RemoteDesk**, остановите Vite через `Ctrl+C` в первом терминале и выполните `docker compose -p remotedesk down`. База сохранится.
 
-## Documentation
+Для телефона или другого компьютера нужен [запуск по HTTPS в локальной сети](docs/DEVELOPMENT.md#attended-lan-acceptance). Адрес `127.0.0.1` с другого устройства не работает. Текущая версия не предназначена для публикации в интернете и не работает без подтверждения на Windows.
 
-- [Architecture](docs/ARCHITECTURE.md)
-- [Development](docs/DEVELOPMENT.md)
-- [Identity API](docs/IDENTITY.md)
-- [Network and signaling](docs/NETWORK.md)
-- [Security](docs/SECURITY.md)
-- [Windows agent](apps/agent-windows/README.md)
-- [Roadmap](docs/ROADMAP.md)
+## Что читать дальше
 
-- [Files and clipboard contracts](docs/DATA.md)
-- [Web client and PWA](docs/WEB.md)
-- [Local release and production boundaries](docs/DEPLOYMENT.md)
-- [Native Windows viewer](apps/native/README.md)
+- [Запуск, сеть и устранение ошибок](docs/DEVELOPMENT.md)
+- [Агент Windows, команды и повторная привязка](apps/agent-windows/README.md)
+- [Браузер, управление с телефона и PWA](docs/WEB.md)
+- [Архитектура](docs/ARCHITECTURE.md), [API аккаунтов и устройств](docs/IDENTITY.md), [WebRTC, TURN и сигналинг](docs/NETWORK.md)
+- [Безопасность](docs/SECURITY.md), [настройки и ограничения развёртывания](docs/DEPLOYMENT.md), [тесты](tests/README.md)
+- [Локальная проверка файлов и текста](docs/DATA.md), [клиент Windows](apps/native/README.md), [планы](docs/ROADMAP.md)
