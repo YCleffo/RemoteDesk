@@ -21,13 +21,20 @@ struct Device {
 }
 
 fn entry() -> Result<keyring::Entry, String> {
-    let url = origin()?;
-    let target = if url == LOCAL_ORIGIN {
+    entry_at(&origin()?)
+}
+
+fn entry_at(origin: &str) -> Result<keyring::Entry, String> {
+    credential_at(origin, USER)
+}
+
+fn credential_at(origin: &str, user: &str) -> Result<keyring::Entry, String> {
+    let target = if origin == LOCAL_ORIGIN {
         SERVICE.to_owned()
     } else {
-        format!("RemoteDesk.{url}")
+        format!("RemoteDesk.{origin}")
     };
-    keyring::Entry::new(&target, USER).map_err(|_| "Windows credential store unavailable".into())
+    keyring::Entry::new(&target, user).map_err(|_| "Windows credential store unavailable".into())
 }
 
 pub fn http_client(timeout: Duration, status_as_error: bool) -> ureq::Agent {
@@ -50,23 +57,55 @@ fn client() -> ureq::Agent {
     http_client(Duration::from_secs(8), true)
 }
 
-fn valid_token(token: &str) -> bool {
+pub(crate) fn valid_token(token: &str) -> bool {
     token.len() == 43
         && token
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-pub fn device_token() -> Result<Zeroizing<String>, String> {
+fn installation_at(origin: &str) -> Result<Zeroizing<String>, String> {
+    let slot = credential_at(origin, "installation-identity")?;
+    match slot.get_password() {
+        Ok(value)
+            if value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+        {
+            return Ok(Zeroizing::new(value));
+        }
+        Ok(_) => return Err("invalid local installation identifier".into()),
+        Err(keyring::Error::NoEntry) => {}
+        Err(_) => return Err("could not read local installation identifier".into()),
+    }
+    let mut random = Zeroizing::new([0u8; 32]);
+    getrandom::fill(random.as_mut()).map_err(|_| "could not generate installation identifier")?;
+    let digits = b"0123456789abcdef";
+    let mut value = Zeroizing::new(String::with_capacity(64));
+    for &byte in random.iter() {
+        value.push(char::from(digits[(byte >> 4) as usize]));
+        value.push(char::from(digits[(byte & 15) as usize]));
+    }
+    slot.set_password(value.as_str())
+        .map_err(|_| "could not store local installation identifier")?;
+    Ok(value)
+}
+
+pub fn host_identity(override_origin: Option<&str>) -> Result<(String, Zeroizing<String>), String> {
+    let origin = match override_origin {
+        Some(value) => parse_origin(value)?,
+        None => origin()?,
+    };
     let token = Zeroizing::new(
-        entry()?
+        entry_at(&origin)?
             .get_password()
             .map_err(|_| "pair this computer before starting RemoteDesk Host")?,
     );
     if !valid_token(token.as_str()) {
         return Err("stored device credential is invalid".into());
     }
-    Ok(token)
+    Ok((format!("{origin}/api/v1"), token))
 }
 
 fn origin() -> Result<String, String> {
@@ -106,19 +145,16 @@ pub fn pair(name: &str) -> Result<(), String> {
         return Err("pairing requires an interactive local terminal".into());
     }
     super::session::require_default_desktop()?;
-    let api = api_base()?;
-    let store = entry()?;
-    match store.get_password() {
-        Ok(value) => {
-            let _existing = Zeroizing::new(value);
-            return Err(
-                "already paired locally; revoke the old device in the web UI before forgetting it"
-                    .into(),
-            );
-        }
-        Err(keyring::Error::NoEntry) => {}
+    let _local_instance = super::power_tray::Instance::acquire()
+        .map_err(|_| "close RemoteDesk Host and any other pairing window before pairing")?;
+    let origin = origin()?;
+    let api = format!("{origin}/api/v1");
+    let store = entry_at(&origin)?;
+    let previous = match store.get_password() {
+        Ok(value) => Some(Zeroizing::new(value)),
+        Err(keyring::Error::NoEntry) => None,
         Err(_) => return Err("cannot read Windows credential store".into()),
-    }
+    };
     eprintln!("Pair this computer only with your own RemoteDesk account at {api}.");
     let code = Zeroizing::new(
         rpassword::prompt_password("One-time enrollment code: ")
@@ -127,10 +163,15 @@ pub fn pair(name: &str) -> Result<(), String> {
     if !valid_token(code.as_str()) {
         return Err("invalid enrollment code".into());
     }
-    let mut response = client()
+    let installation = installation_at(&origin)?;
+    let client = client();
+    let mut request = client
         .post(format!("{api}/devices/claim"))
-        .header("X-RemoteDesk-Request", "1")
-        .send_json(serde_json::json!({"code": code.as_str(), "name": name.trim()}))
+        .header("X-RemoteDesk-Request", "1");
+    if let Some(previous) = previous.as_deref().filter(|value| valid_token(value)) {
+        request = request.header("Authorization", format!("Bearer {previous}"));
+    }
+    let mut response = request.send_json(serde_json::json!({"code": code.as_str(), "name": name.trim(), "installation": installation.as_str()}))
         .map_err(|_| "pairing request failed; check local server and code")?;
     if response.status().as_u16() != 201 {
         return Err("pairing was not accepted".into());

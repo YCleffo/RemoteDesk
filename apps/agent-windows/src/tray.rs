@@ -1,5 +1,15 @@
-use crate::desktop_host::{Host, HostApi};
-use std::{cell::RefCell, mem::size_of, sync::Arc, time::Duration};
+use crate::{
+    desktop_host::{Host, HostApi},
+    tray_icon::TrayIcon,
+    tray_notice::{Notice, Notices},
+};
+use std::{
+    cell::RefCell,
+    mem::size_of,
+    sync::Arc,
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
@@ -18,7 +28,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{Error, w},
+    core::{Error, HSTRING, PCWSTR, w},
 };
 
 const TRAY_MESSAGE: u32 = WM_APP + 1;
@@ -27,7 +37,73 @@ const ICON_ID: u32 = 1;
 const CLOSE_TIMER: usize = 1;
 const SESSION_TIMER: usize = 2;
 const STOP_HOTKEY: i32 = 1;
-thread_local! { static HOST: RefCell<Option<Arc<Host>>> = const { RefCell::new(None) }; }
+const TEST_NOTICE: i32 = 4;
+const OPEN_SITE: i32 = 5;
+struct BrowserLaunch {
+    api: HostApi,
+    task: Option<JoinHandle<String>>,
+}
+thread_local! {
+    static HOST: RefCell<Option<Arc<Host>>> = const { RefCell::new(None) };
+    static SITE: RefCell<Option<BrowserLaunch>> = const { RefCell::new(None) };
+    static NOTICES: RefCell<Notices> = RefCell::new(Notices::default());
+}
+fn request_browser() {
+    SITE.with_borrow_mut(|slot| {
+        if let Some(launch) = slot
+            && launch.task.is_none()
+        {
+            let api = launch.api.clone();
+            launch.task = Some(std::thread::spawn(move || api.browser_link()));
+        }
+    });
+}
+fn open_requested_browser(hwnd: HWND) {
+    let task = SITE.with_borrow_mut(|slot| {
+        let launch = slot.as_mut()?;
+        launch
+            .task
+            .as_ref()?
+            .is_finished()
+            .then(|| launch.task.take())
+            .flatten()
+    });
+    let Some(url) = task.and_then(|worker| worker.join().ok()) else {
+        return;
+    };
+    if super::session::require_default_desktop().is_err() {
+        return;
+    }
+    let url = HSTRING::from(url);
+    // SAFETY: hwnd belongs to the tray and the NUL-terminated URL is restricted to
+    // the configured origin and an optional bounded browser proof fragment.
+    unsafe {
+        if ShellExecuteW(
+            Some(hwnd),
+            w!("open"),
+            PCWSTR(url.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+        .0 as isize
+            <= 32
+        {
+            MessageBoxW(
+                Some(hwnd),
+                w!("Не удалось открыть браузер."),
+                w!("RemoteDesk"),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
+    }
+}
+fn tooltip(host: Option<&Host>) -> String {
+    format!(
+        "RemoteDesk · {}",
+        host.map_or("Удалённый доступ выключен", Host::tooltip)
+    )
+}
 fn active_host() -> Option<Arc<Host>> {
     HOST.with(|h| h.borrow().clone())
 }
@@ -73,6 +149,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     PostQuitMessage(0);
                 } else if wp.0 == SESSION_TIMER {
                     super::power_tray::tick(hwnd);
+                    open_requested_browser(hwnd);
                     if let Some(host) = active_host() {
                         let mut tip = NOTIFYICONDATAW {
                             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -81,12 +158,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                             uFlags: NIF_TIP,
                             ..Default::default()
                         };
-                        for (dst, src) in tip.szTip.iter_mut().zip(host.tooltip().encode_utf16()) {
+                        for (dst, src) in tip
+                            .szTip
+                            .iter_mut()
+                            .take(127)
+                            .zip(tooltip(Some(&host)).encode_utf16())
+                        {
                             *dst = src;
                         }
                         if !Shell_NotifyIconW(NIM_MODIFY, &tip).as_bool() {
                             host.stop();
                             PostQuitMessage(0);
+                        } else if let Some(notice) =
+                            NOTICES.with_borrow_mut(|n| n.update(Instant::now(), &host.state()))
+                        {
+                            notice.show(hwnd, ICON_ID);
                         }
                     }
                 }
@@ -123,8 +209,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 LRESULT(0)
             }
             TRAY_MESSAGE => {
-                if matches!(lp.0 as u32, WM_RBUTTONUP | WM_LBUTTONUP)
-                    && let Ok(menu) = CreatePopupMenu()
+                if matches!(
+                    lp.0 as u32,
+                    WM_RBUTTONUP | WM_LBUTTONUP | NIN_BALLOONUSERCLICK
+                ) && let Ok(menu) = CreatePopupMenu()
                 {
                     let host = active_host();
                     let host_state = host.as_ref().map(|host| host.menu(menu));
@@ -133,11 +221,27 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                             menu,
                             MF_STRING | MF_GRAYED,
                             0,
-                            w!("Remote access disabled"),
+                            w!("Удалённый доступ выключен"),
                         );
                     }
+                    if host.is_some() {
+                        let _ = AppendMenuW(
+                            menu,
+                            MF_STRING,
+                            OPEN_SITE as usize,
+                            w!("Открыть RemoteDesk в браузере"),
+                        );
+                    }
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                     let _ = super::power_tray::append_items(menu);
-                    let _ = AppendMenuW(menu, MF_STRING, 1, w!("Exit RemoteDesk"));
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        TEST_NOTICE as usize,
+                        w!("Проверить уведомления"),
+                    );
+                    let _ = AppendMenuW(menu, MF_STRING, 1, w!("Выход из RemoteDesk"));
                     let mut pt = POINT::default();
                     if GetCursorPos(&mut pt).is_ok() {
                         let _ = SetForegroundWindow(hwnd);
@@ -154,9 +258,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                             stop_host();
                             super::power_tray::disable();
                             PostQuitMessage(0);
+                        } else if selection.0 == TEST_NOTICE {
+                            Notice::Test.show(hwnd, ICON_ID);
+                        } else if selection.0 == OPEN_SITE {
+                            request_browser();
                         } else {
                             if let (Some(host), Some(state)) = (host, host_state) {
-                                host.select(state, selection.0);
+                                host.select(hwnd, state, selection.0);
                             }
                             super::power_tray::handle(hwnd, selection.0);
                         }
@@ -214,7 +322,7 @@ pub fn run(
         let mut worker = None;
         let mut hotkey = false;
         let result = (|| {
-            let icon = LoadIconW(None, IDI_APPLICATION)?;
+            let icon = TrayIcon::load()?;
             let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
             if taskbar_created == 0 {
                 return Err(Error::from_thread());
@@ -225,14 +333,15 @@ pub fn run(
                 uID: ICON_ID,
                 uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
                 uCallbackMessage: TRAY_MESSAGE,
-                hIcon: icon,
+                hIcon: icon.0,
                 ..Default::default()
             };
-            for (dst, src) in data.szTip.iter_mut().zip(
-                host.as_ref()
-                    .map_or("RemoteDesk - remote access disabled", |(h, _)| h.tooltip())
-                    .encode_utf16(),
-            ) {
+            for (dst, src) in data
+                .szTip
+                .iter_mut()
+                .take(127)
+                .zip(tooltip(host.as_ref().map(|(h, _)| h.as_ref())).encode_utf16())
+            {
                 *dst = src;
             }
             if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
@@ -259,6 +368,12 @@ pub fn run(
                         )
                         .is_ok();
                         HOST.with(|slot| *slot.borrow_mut() = Some(host.clone()));
+                        SITE.with_borrow_mut(|slot| {
+                            *slot = Some(BrowserLaunch {
+                                api: api.clone(),
+                                task: None,
+                            })
+                        });
                         worker = Some(std::thread::spawn(move || host.serve(api)));
                         println!(
                             "RemoteDesk Host is visible in the tray. Open its menu to approve or stop a session."
@@ -293,6 +408,12 @@ pub fn run(
                     let _ = worker.join();
                 }
                 HOST.with(|slot| slot.borrow_mut().take());
+                if let Some(task) = SITE
+                    .with_borrow_mut(Option::take)
+                    .and_then(|launch| launch.task)
+                {
+                    let _ = task.join();
+                }
                 let _ = KillTimer(Some(hwnd), SESSION_TIMER);
                 let _ = KillTimer(Some(hwnd), CLOSE_TIMER);
                 let _ = WTSUnRegisterSessionNotification(hwnd);

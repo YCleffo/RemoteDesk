@@ -2,6 +2,7 @@ name: remotedesk
 services:
   db:
     image: postgres:18-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_DB: remotedesk
       POSTGRES_USER: remotedesk
@@ -17,6 +18,7 @@ services:
     mem_limit: 512m
     cpus: 2.0
   server:
+    restart: unless-stopped
     build:
       context: ./apps/server
       target: server

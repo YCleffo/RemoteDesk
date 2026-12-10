@@ -9,6 +9,8 @@ export type DesktopStats = {
   fps?: number
   bitrateBps?: number
   packetLossPercent?: number
+  videoBufferMs?: number
+  videoDecodeMs?: number
 }
 
 type Stat = Record<string, unknown>
@@ -20,6 +22,9 @@ type VideoSample = {
   bytes?: number
   received?: number
   lost?: number
+  bufferSeconds?: number
+  emitted?: number
+  decodeSeconds?: number
 }
 
 const sampleIntervalMs = 1000
@@ -75,13 +80,19 @@ function read(report: RTCStatsReport, before: VideoSample | undefined) {
   if (typeof video?.id !== 'string' || timestamp === undefined) return { stats, video: undefined }
   const sample: VideoSample = { streamId: video.id, pairId: typeof pair?.id === 'string' ? pair.id : undefined, timestamp,
     frames: number(video.framesDecoded), bytes: number(video.bytesReceived),
-    received: number(video.packetsReceived), lost: number(video.packetsLost, -Infinity) }
+    received: number(video.packetsReceived), lost: number(video.packetsLost, -Infinity),
+    bufferSeconds: number(video.jitterBufferDelay), emitted: number(video.jitterBufferEmittedCount),
+    decodeSeconds: number(video.totalDecodeTime) }
   if (before?.streamId === sample.streamId && before.pairId === sample.pairId) {
     const elapsed = timestamp - before.timestamp
     if (elapsed > 0 && elapsed <= staleAfterMs) {
       const frames = delta(sample.frames, before.frames), bytes = delta(sample.bytes, before.bytes)
       if (frames !== undefined) stats.fps = number(frames * 1000 / elapsed)
       if (bytes !== undefined) stats.bitrateBps = number(bytes * 8000 / elapsed)
+      const bufferSeconds = delta(sample.bufferSeconds, before.bufferSeconds), emitted = delta(sample.emitted, before.emitted)
+      const decodeSeconds = delta(sample.decodeSeconds, before.decodeSeconds)
+      if (bufferSeconds !== undefined && emitted) stats.videoBufferMs = number(bufferSeconds * 1000 / emitted)
+      if (decodeSeconds !== undefined && frames) stats.videoDecodeMs = number(decodeSeconds * 1000 / frames)
       const received = delta(sample.received, before.received), lost = delta(sample.lost, before.lost)
       // Late packets can reduce the cumulative loss counter. That window has no comparable rate.
       if (received !== undefined && lost !== undefined && received + lost > 0) stats.packetLossPercent = number(lost / (received + lost) * 100)

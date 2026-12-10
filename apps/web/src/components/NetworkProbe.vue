@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { onUnmounted, ref } from 'vue'
 import { localWebRTCProbe } from '../network'
+import IconButton from './IconButton.vue'
+import SolarIcon from './SolarIcon.vue'
+import Disclosure from './Disclosure.vue'
 
 const busy = ref(false)
 const result = ref('')
@@ -24,13 +27,12 @@ async function run() {
 </script>
 
 <template>
-  <div class="empty">
-    <div class="toolbar">
-      <h2>Диагностика сети</h2>
-      <button v-if="busy" @click="controller?.abort()">Отменить</button>
-      <button v-else type="button" @click="run">Проверить WebRTC</button>
+  <Disclosure class="workspace-row" icon="diagnostics" label="Проверка WebRTC">
+    <div class="toolbar network-probe-actions">
+      <p>Проверка внутри браузера, без агента и TURN.</p>
+      <IconButton v-if="busy" icon="close" label="Отменить проверку WebRTC" @click="controller?.abort()" />
+      <button v-else type="button" @click="run"><SolarIcon name="diagnostics" />Проверить WebRTC</button>
     </div>
-    <p>Проверка между двумя локальными WebRTC-пирами браузера. Без камеры, микрофона, экрана и внешних ICE-серверов. Не проверяет соединение с агентом или TURN.</p>
     <p role="status">{{ busy ? 'Установка тестового соединения…' : result }}</p>
-  </div>
+  </Disclosure>
 </template>

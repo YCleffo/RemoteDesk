@@ -1,20 +1,36 @@
-pub const HELP: &str = "RemoteDesk agent\n  check-session\n  displays\n  encoders\n  encode-benchmark\n  hardware-benchmark\n  tray [--seconds 1..10]\n  host [--display INDEX]\n  benchmark --display INDEX --seconds 1..10 --confirm-local-capture\n  pipeline-benchmark --display INDEX --seconds 1..10 --confirm-local-capture\n  pair --name NAME\n  identity\n  diagnostic --grant UUID --confirm-local-probe\n  forget --confirm-local-forget\nHost requires local approval for each session. No service or unattended access.";
+pub const HELP: &str = "RemoteDesk agent\n  check-session\n  displays\n  encoders\n  encode-benchmark\n  hardware-benchmark\n  tray [--seconds 1..10]\n  host [--display INDEX] [--origin ORIGIN] [--background]\n  benchmark --display INDEX --seconds 1..10 --confirm-local-capture\n  pipeline-benchmark --display INDEX --seconds 1..10 --confirm-local-capture\n  pair --name NAME\n  identity\n  diagnostic --grant UUID --confirm-local-probe\n  forget --confirm-local-forget\nHost runs in the unlocked Windows desktop. Approval is required unless separately enabled in the tray.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
-    Host { display: usize },
+    Host {
+        display: usize,
+        origin: Option<String>,
+        background: bool,
+    },
     Help,
     CheckSession,
     Displays,
     Encoders,
     EncodeBenchmark,
     HardwareBenchmark,
-    Tray { seconds: Option<u64> },
-    Benchmark { display: usize, seconds: u64 },
-    PipelineBenchmark { display: usize, seconds: u64 },
-    Pair { name: String },
+    Tray {
+        seconds: Option<u64>,
+    },
+    Benchmark {
+        display: usize,
+        seconds: u64,
+    },
+    PipelineBenchmark {
+        display: usize,
+        seconds: u64,
+    },
+    Pair {
+        name: String,
+    },
     Identity,
-    Diagnostic { grant: String },
+    Diagnostic {
+        grant: String,
+    },
     Forget,
 }
 
@@ -34,19 +50,37 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             Ok(Command::CheckSession)
         }
         Some("host") => {
-            let display = match args.next().as_deref() {
-                None => 0,
-                Some("--display") => args
-                    .next()
-                    .ok_or("missing display index")?
-                    .parse()
-                    .map_err(|_| "invalid display index")?,
-                _ => return Err("unexpected host argument".into()),
-            };
-            if display >= 4096 || args.next().is_some() {
-                return Err("invalid display or extra argument".into());
+            let (mut display, mut origin, mut background) = (None, None, false);
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--display" if display.is_none() => {
+                        display = Some(
+                            args.next()
+                                .ok_or("missing display index")?
+                                .parse()
+                                .map_err(|_| "invalid display index")?,
+                        );
+                    }
+                    "--origin" if origin.is_none() => {
+                        let value = args
+                            .next()
+                            .filter(|value| !value.is_empty() && !value.starts_with('-'))
+                            .ok_or("missing origin")?;
+                        origin = Some(value);
+                    }
+                    "--background" if !background => background = true,
+                    _ => return Err("unexpected or duplicate host argument".into()),
+                }
             }
-            Ok(Command::Host { display })
+            let display = display.unwrap_or(0);
+            if display >= 4096 {
+                return Err("invalid display index".into());
+            }
+            Ok(Command::Host {
+                display,
+                origin,
+                background,
+            })
         }
         Some("hardware-benchmark") => {
             if args.next().is_some() {
@@ -205,6 +239,20 @@ mod tests {
     use super::*;
     fn p(s: &str) -> Result<Command, String> {
         parse(s.split_whitespace().map(str::to_owned))
+    }
+    #[test]
+    fn scheduled_host_takes_origin_without_implicit_approval() {
+        assert_eq!(
+            p("host --display 2 --origin https://192.0.2.10:8443 --background").unwrap(),
+            Command::Host {
+                display: 2,
+                origin: Some("https://192.0.2.10:8443".into()),
+                background: true
+            }
+        );
+        assert!(p("host --background --background").is_err());
+        assert!(p("host --origin --background").is_err());
+        assert!(p("host --auto-approve").is_err());
     }
     #[test]
     fn no_implicit_capture() {

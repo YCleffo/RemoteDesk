@@ -9,6 +9,7 @@ services:
     ports: !reset []
   web:
     image: nginx:1.28-alpine
+    restart: unless-stopped
     environment:
       REMOTEDESK_HTTPS_ORIGIN: ${REMOTEDESK_HTTPS_ORIGIN:?Set the trusted LAN HTTPS origin}
       NGINX_ENVSUBST_FILTER: '^REMOTEDESK_HTTPS_ORIGIN$'

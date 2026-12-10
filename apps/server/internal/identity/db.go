@@ -32,7 +32,7 @@ func Migrate(ctx context.Context, db *pgxpool.Pool) error {
 	if err = tx.QueryRow(ctx, "SELECT COALESCE(max(version),0), count(*), count(*) FILTER (WHERE version <= 0) FROM schema_migrations").Scan(&version, &count, &invalid); err != nil {
 		return err
 	}
-	const latest = 3
+	const latest = 4
 	if invalid != 0 || version < 0 || count != version || version > latest {
 		return fmt.Errorf("unsupported or noncontiguous schema version %d", version)
 	}

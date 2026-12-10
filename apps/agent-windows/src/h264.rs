@@ -51,6 +51,10 @@ impl Encoder {
         unsafe {
             let transform: IMFTransform =
                 CoCreateInstance(&CMSH264EncoderMFT, None, CLSCTX_INPROC_SERVER)?;
+            // Some Windows builds expose this hint through MFT attributes.
+            if let Ok(attributes) = transform.GetAttributes() {
+                let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
+            }
             let output = media_type(MFVideoFormat_H264, width, height)?;
             output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
             output.SetUINT32(&MF_MT_MPEG2_PROFILE, 66)?;

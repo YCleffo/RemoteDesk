@@ -23,6 +23,7 @@ const cookieName = "remotedesk_session"
 type API struct {
 	signalWaitSlots chan struct{}
 	signals         signalStore
+	browserProofs   browserProofStore
 	desktopICE      DesktopICE
 	db              *pgxpool.Pool
 	secure          bool
@@ -60,14 +61,18 @@ func (a *API) Routes(r chi.Router) {
 		r.Post("/auth/logout", a.logout)
 		r.Get("/auth/me", a.me)
 		r.Get("/devices", a.devices)
+		r.Post("/agent/browser-proof", a.issueBrowserProof)
+		r.Post("/browser/device", a.markBrowserDevice)
 		r.Post("/enrollments", a.enrollment)
 		r.Delete("/enrollments/{id}", a.cancelEnrollment)
 		r.Post("/devices/claim", a.claim)
 		r.Get("/agent/me", a.agentMe)
 		r.Delete("/devices/{id}", a.revokeDevice)
+		r.Delete("/devices/{id}/record", a.deleteRevokedDevice)
 		r.Get("/grants", a.grants)
 		r.Post("/grants", a.grant)
 		r.Delete("/grants/{id}", a.revokeGrant)
+		r.Delete("/grants/{id}/history", a.hideGrant)
 		r.Post("/signaling/{id}/offer", a.signalOffer)
 		r.Get("/signaling/{id}", a.signalGet(false))
 		r.Delete("/signaling/{id}", a.signalDelete(false))
@@ -311,6 +316,7 @@ type Device struct {
 	Created time.Time `json:"createdAt"`
 	Revoked bool      `json:"revoked"`
 	Online  bool      `json:"online"`
+	Local   bool      `json:"local,omitempty"`
 }
 
 func (a *API) devices(w http.ResponseWriter, r *http.Request) {
@@ -318,7 +324,7 @@ func (a *API) devices(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rows, err := a.db.Query(r.Context(), `SELECT id::text,name,created_at,revoked_at IS NOT NULL FROM devices WHERE account_id=$1 ORDER BY created_at DESC LIMIT 200`, p.Account)
+	rows, err := a.db.Query(r.Context(), `SELECT d.id::text,d.name,d.created_at,d.revoked_at IS NOT NULL,COALESCE(d.id=s.local_device_id,false) FROM devices d JOIN auth_sessions s ON s.id=$2 AND s.account_id=d.account_id WHERE d.account_id=$1 ORDER BY (d.revoked_at IS NOT NULL), d.created_at DESC LIMIT 200`, p.Account, p.ID)
 	if err != nil {
 		internal(w, err)
 		return
@@ -327,7 +333,7 @@ func (a *API) devices(w http.ResponseWriter, r *http.Request) {
 	list := make([]Device, 0)
 	for rows.Next() {
 		var d Device
-		if err = rows.Scan(&d.ID, &d.Name, &d.Created, &d.Revoked); err != nil {
+		if err = rows.Scan(&d.ID, &d.Name, &d.Created, &d.Revoked, &d.Local); err != nil {
 			internal(w, err)
 			return
 		}
@@ -407,14 +413,15 @@ func (a *API) claim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var v struct {
-		Code string `json:"code"`
-		Name string `json:"name"`
+		Code         string `json:"code"`
+		Name         string `json:"name"`
+		Installation string `json:"installation,omitempty"`
 	}
 	if !decode(w, r, &v) {
 		return
 	}
 	v.Name = strings.TrimSpace(v.Name)
-	if !validToken(v.Code) || !validDeviceName(v.Name) {
+	if !validToken(v.Code) || !validDeviceName(v.Name) || (v.Installation != "" && !validInstallation(v.Installation)) {
 		fail(w, 400, "invalid_enrollment")
 		return
 	}
@@ -449,8 +456,25 @@ func (a *API) claim(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
-	err = tx.QueryRow(r.Context(), `INSERT INTO devices(account_id,name,token_hash) VALUES($1,$2,$3) RETURNING id::text`, account, v.Name, hash).Scan(&id)
+	var installation []byte
+	if v.Installation != "" {
+		installation = digest(v.Installation)
+		if previous, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); validToken(previous) {
+			// Upgrade an existing enrollment without guessing from its display name.
+			_, err = tx.Exec(r.Context(), `UPDATE devices d SET installation_hash=$1 WHERE d.token_hash=$2 AND d.account_id=$3 AND d.installation_hash IS NULL AND NOT EXISTS(SELECT 1 FROM devices WHERE account_id=$3 AND installation_hash=$1)`, installation, digest(previous), account)
+			if err != nil {
+				internal(w, err)
+				return
+			}
+		}
+	}
+	err = tx.QueryRow(r.Context(), `INSERT INTO devices(account_id,name,token_hash,installation_hash) VALUES($1,$2,$3,$4)
+	ON CONFLICT(account_id,installation_hash) DO UPDATE SET name=excluded.name,token_hash=excluded.token_hash,revoked_at=NULL RETURNING id::text`, account, v.Name, hash, installation).Scan(&id)
 	if err != nil {
+		internal(w, err)
+		return
+	}
+	if _, err = tx.Exec(r.Context(), `UPDATE connection_grants SET revoked_at=clock_timestamp() WHERE account_id=$1 AND device_id=$2 AND revoked_at IS NULL`, account, id); err != nil {
 		internal(w, err)
 		return
 	}
@@ -458,6 +482,7 @@ func (a *API) claim(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
+	a.signals.dropParticipant(id, true)
 	respond(w, 201, map[string]string{"id": id, "deviceToken": token})
 }
 func (a *API) agentMe(w http.ResponseWriter, r *http.Request) {
@@ -516,6 +541,7 @@ type Grant struct {
 	DeviceID string    `json:"deviceId"`
 	Scope    string    `json:"scope"`
 	Expires  time.Time `json:"expiresAt"`
+	Created  time.Time `json:"createdAt,omitzero"`
 	Active   bool      `json:"active"`
 	Kind     string    `json:"kind,omitempty"`
 }
@@ -525,7 +551,7 @@ func (a *API) grants(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rows, err := a.db.Query(r.Context(), `SELECT g.id::text,g.device_id::text,g.scope,g.expires_at,(g.revoked_at IS NULL AND g.expires_at>now() AND d.revoked_at IS NULL AND s.revoked_at IS NULL AND s.expires_at>now()),g.kind FROM connection_grants g JOIN devices d ON d.id=g.device_id JOIN auth_sessions s ON s.id=g.auth_session_id WHERE g.account_id=$1 ORDER BY g.created_at DESC LIMIT 200`, p.Account)
+	rows, err := a.db.Query(r.Context(), `SELECT g.id::text,g.device_id::text,g.scope,g.expires_at,(g.revoked_at IS NULL AND g.expires_at>now() AND d.revoked_at IS NULL AND s.revoked_at IS NULL AND s.expires_at>now()),g.kind,g.created_at FROM connection_grants g JOIN devices d ON d.id=g.device_id JOIN auth_sessions s ON s.id=g.auth_session_id WHERE g.account_id=$1 AND g.hidden_at IS NULL ORDER BY g.created_at DESC LIMIT 200`, p.Account)
 	if err != nil {
 		internal(w, err)
 		return
@@ -534,7 +560,7 @@ func (a *API) grants(w http.ResponseWriter, r *http.Request) {
 	list := make([]Grant, 0)
 	for rows.Next() {
 		var g Grant
-		if err = rows.Scan(&g.ID, &g.DeviceID, &g.Scope, &g.Expires, &g.Active, &g.Kind); err != nil {
+		if err = rows.Scan(&g.ID, &g.DeviceID, &g.Scope, &g.Expires, &g.Active, &g.Kind, &g.Created); err != nil {
 			internal(w, err)
 			return
 		}
@@ -571,20 +597,20 @@ func (a *API) grant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rollback(tx)
-	var device string
-	err = tx.QueryRow(r.Context(), `SELECT id::text FROM devices WHERE id::text=$1 AND account_id=$2 AND revoked_at IS NULL FOR UPDATE`, v.DeviceID, p.Account).Scan(&device)
+	var session string
+	err = tx.QueryRow(r.Context(), `SELECT id::text FROM auth_sessions WHERE id=$1 AND revoked_at IS NULL AND expires_at>clock_timestamp() FOR UPDATE`, p.ID).Scan(&session)
 	if errors.Is(err, pgx.ErrNoRows) {
-		fail(w, 404, "not_found")
+		fail(w, 401, "unauthenticated")
 		return
 	}
 	if err != nil {
 		internal(w, err)
 		return
 	}
-	var session string
-	err = tx.QueryRow(r.Context(), `SELECT id::text FROM auth_sessions WHERE id=$1 AND revoked_at IS NULL AND expires_at>clock_timestamp() FOR UPDATE`, p.ID).Scan(&session)
+	var device string
+	err = tx.QueryRow(r.Context(), `SELECT id::text FROM devices WHERE id::text=$1 AND account_id=$2 AND revoked_at IS NULL FOR UPDATE`, v.DeviceID, p.Account).Scan(&device)
 	if errors.Is(err, pgx.ErrNoRows) {
-		fail(w, 401, "unauthenticated")
+		fail(w, 404, "not_found")
 		return
 	}
 	if err != nil {

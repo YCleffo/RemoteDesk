@@ -2,9 +2,13 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useIdentityStore } from '../identity'
 import { deviceWebRTCProbe, type ProbePhase } from '../network'
+import IconButton from './IconButton.vue'
+import SolarIcon from './SolarIcon.vue'
+import Disclosure from './Disclosure.vue'
+import SelectControl from './SelectControl.vue'
 
 const store = useIdentityStore()
-const devices = computed(() => store.devices.filter(device => !device.revoked))
+const devices = computed(() => store.devices.filter(device => !device.revoked && !device.local))
 const selected = defineModel<string>('selected', { required: true })
 const grant = ref('')
 const busy = ref(false)
@@ -45,23 +49,22 @@ async function run() {
 </script>
 
 <template>
-  <div v-if="devices.length" class="empty">
-    <h2>Проверка связи с агентом</h2>
-    <p>Только тестовый DataChannel, без доступа к экрану, клавиатуре и файлам.</p>
+  <Disclosure v-if="devices.length" class="workspace-row" icon="link" label="Связь с агентом">
+    <p>Проверка без доступа к экрану, клавиатуре и файлам.</p>
     <div class="probe-actions">
       <label>Устройство
-        <select v-model="selected" :disabled="busy">
+        <SelectControl v-model="selected" :disabled="busy">
           <option value="" disabled>Выбрать устройство</option>
           <option v-for="device in devices" :key="device.id" :value="device.id">{{ device.name }}</option>
-        </select>
+        </SelectControl>
       </label>
-      <button v-if="busy" @click="controller?.abort()">Отменить</button>
-      <button v-else :disabled="!devices.some(d => d.id === selected)" @click="run">Проверить связь</button>
+      <IconButton v-if="busy" icon="close" label="Отменить проверку связи" @click="controller?.abort()" />
+      <button v-else :disabled="!devices.some(d => d.id === selected)" @click="run"><SolarIcon name="link" />Проверить связь</button>
     </div>
     <div v-if="grant" class="code">
       <p>На выбранном компьютере выполните в локальной консоли в течение 90 секунд:</p>
       <code>.\target\debug\remotedesk-agent.exe diagnostic --grant {{ grant }} --confirm-local-probe</code>
     </div>
     <p role="status">{{ busy ? phaseText[phase] : result }}</p>
-  </div>
+  </Disclosure>
 </template>

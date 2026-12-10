@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, shallowRef } from 'vue'
 import { hashSelectedFile, MAX_CLIPBOARD_BYTES, MAX_FILE_BYTES, textBytes, validDigest } from '../local-data'
+import Disclosure from './Disclosure.vue'
+import IconButton from './IconButton.vue'
+import SolarIcon from './SolarIcon.vue'
 
 const selected = shallowRef<File | null>(null)
 const fileInput = ref<HTMLInputElement | null>(null)
@@ -84,40 +87,32 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section class="empty data-tools" aria-labelledby="local-data-title">
-    <h2 id="local-data-title">Локальная проверка файлов и текста</h2>
-    <p>Данные остаются в браузере. Передача на другое устройство не включена.</p>
-    <div class="data-tools-grid">
-      <div class="data-tool">
-        <h3>Проверка SHA-256</h3>
-        <label>Выберите файл (до 100 МиБ)
-          <input ref="fileInput" type="file" :disabled="busy" @change="choose">
-        </label>
-        <p v-if="selected">{{ selected.name }} · {{ selected.size.toLocaleString('ru-RU') }} байт</p>
-        <div class="actions">
-          <button v-if="busy" type="button" @click="controller?.abort()">Отменить</button>
-          <button v-else type="button" class="primary" :disabled="!selected" @click="calculate">Вычислить SHA-256</button>
-          <button type="button" :disabled="busy" @click="clearFile">Очистить</button>
-        </div>
-        <p role="status">{{ fileStatus }}</p>
-        <div v-if="digest" class="code"><code>{{ digest }}</code></div>
-        <label>Ожидаемая контрольная сумма (необязательно)
-          <input v-model="expected" type="text" maxlength="64" spellcheck="false" autocomplete="off">
-        </label>
-        <p v-if="comparison" role="status">{{ comparison }}</p>
-      </div>
-      <div class="data-tool">
-        <h3>Обычный текст</h3>
-        <label>Введите или вставьте текст вручную
-          <textarea v-model="text" :maxlength="MAX_CLIPBOARD_BYTES" :disabled="copying" rows="4" spellcheck="false" autocomplete="off" @input="textStatus = ''"></textarea>
-        </label>
-        <p role="status">{{ size === null ? 'Недопустимый текст или превышен лимит 64 КиБ.' : size.toLocaleString('ru-RU') + ' / 65 536 байт UTF-8' }}</p>
-        <div class="actions">
-          <button type="button" :disabled="!canCopy" @click="copyText">Скопировать локально</button>
-          <button type="button" :disabled="copying" @click="clearText">Очистить</button>
-        </div>
-        <p role="status">{{ textStatus }}</p>
-      </div>
+  <Disclosure class="workspace-row data-tool" icon="file-check" label="Проверка файла (SHA-256)">
+    <label>Выберите файл (до 100 МиБ)
+      <input ref="fileInput" type="file" :disabled="busy" @change="choose">
+    </label>
+    <p v-if="selected">{{ selected.name }} · {{ selected.size.toLocaleString('ru-RU') }} байт</p>
+    <div class="actions">
+      <IconButton v-if="busy" icon="close" label="Отменить вычисление" @click="controller?.abort()" />
+      <button v-else type="button" class="primary" :disabled="!selected" @click="calculate">Вычислить SHA-256</button>
+      <IconButton icon="trash" label="Очистить проверку файла" :disabled="busy" @click="clearFile" />
     </div>
-  </section>
+    <p role="status">{{ fileStatus }}</p>
+    <div v-if="digest" class="code"><code>{{ digest }}</code></div>
+    <label>Ожидаемая контрольная сумма (необязательно)
+      <input v-model="expected" type="text" maxlength="64" spellcheck="false" autocomplete="off">
+    </label>
+    <p v-if="comparison" role="status">{{ comparison }}</p>
+  </Disclosure>
+  <Disclosure class="workspace-row data-tool" icon="text" label="Локальный текст">
+    <label>Введите или вставьте текст вручную
+      <textarea v-model="text" :maxlength="MAX_CLIPBOARD_BYTES" :disabled="copying" rows="4" spellcheck="false" autocomplete="off" @input="textStatus = ''"></textarea>
+    </label>
+    <p role="status">{{ size === null ? 'Недопустимый текст или превышен лимит 64 КиБ.' : size.toLocaleString('ru-RU') + ' / 65 536 байт UTF-8' }}</p>
+    <div class="actions">
+      <button type="button" :disabled="!canCopy" @click="copyText"><SolarIcon name="copy" />Скопировать</button>
+      <IconButton icon="trash" label="Очистить текст" :disabled="copying" @click="clearText" />
+    </div>
+    <p role="status">{{ textStatus }}</p>
+  </Disclosure>
 </template>

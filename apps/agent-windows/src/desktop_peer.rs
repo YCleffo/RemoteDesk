@@ -30,8 +30,11 @@ use webrtc::{
         peer_connection_state::RTCPeerConnectionState, policy::bundle_policy::RTCBundlePolicy,
         sdp::session_description::RTCSessionDescription,
     },
+    rtcp::payload_feedbacks::{
+        full_intra_request::FullIntraRequest, picture_loss_indication::PictureLossIndication,
+    },
     rtp_transceiver::{
-        RTCRtpTransceiverInit,
+        RTCPFeedback, RTCRtpTransceiverInit,
         rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
         rtp_transceiver_direction::RTCRtpTransceiverDirection,
     },
@@ -101,6 +104,10 @@ pub fn h264_codec() -> (MediaEngine, RTCRtpCodecCapability) {
         clock_rate: 90_000,
         sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
             .into(),
+        rtcp_feedback: vec![RTCPFeedback {
+            typ: "nack".into(),
+            parameter: "pli".into(),
+        }],
         ..Default::default()
     };
     let mut engine = MediaEngine::default();
@@ -328,11 +335,20 @@ async fn transport(
     let mut seen = Vec::new();
     add_candidates(peer, &mut seen, initial.candidates).await?;
 
+    let refresh_frame = Arc::new(AtomicBool::new(false));
+    let feedback = refresh_frame.clone();
     let rtcp = tokio::spawn(async move {
         let mut buf = [0u8; 1500];
-        while sender.read(&mut buf).await.is_ok() {}
+        while let Ok((packets, _)) = sender.read(&mut buf).await {
+            if packets.iter().any(|packet| {
+                packet.as_any().is::<PictureLossIndication>()
+                    || packet.as_any().is::<FullIntraRequest>()
+            }) {
+                feedback.store(true, Ordering::Release);
+            }
+        }
     });
-    let (frames, mut encoded) = mpsc::channel(2);
+    let (frames, mut encoded) = mpsc::channel(1);
     let send_gate = gate.clone();
     let stream = tokio::spawn(async move {
         while let Some((epoch, sample)) = encoded.recv().await {
@@ -350,7 +366,7 @@ async fn transport(
     });
     let cap_gate = gate.clone();
     let capture = std::thread::spawn(move || {
-        let result = capture_loop(display, &cap_gate, rx, &frames);
+        let result = capture_loop(display, &cap_gate, rx, &frames, &refresh_frame);
         cap_gate.stop();
         result
     });
@@ -434,9 +450,11 @@ fn capture_loop(
     gate: &Gate,
     mut input: mpsc::Receiver<(u64, Input)>,
     frames: &mpsc::Sender<(u64, Sample)>,
+    refresh_frame: &AtomicBool,
 ) -> Result<(), &'static str> {
     let mut capture = None;
     let mut encoder = None;
+    let mut last_encoder_start = None::<Instant>;
     let mut previous = None;
     let mut injector = Injector::default();
     let mut epoch = 0;
@@ -447,6 +465,7 @@ fn capture_loop(
             injector.release();
             previous = None;
             encoder = None;
+            last_encoder_start = None;
             capture = None;
             epoch = next_epoch;
             for _ in 0..64 {
@@ -470,17 +489,21 @@ fn capture_loop(
             (rect.bottom - rect.top) as usize,
         )
         .map_err(|_| "unsupported desktop dimensions")?;
-        for _ in 0..32 {
-            if !gate.open() {
-                break;
+        let mut drain_input = || -> Result<(), &'static str> {
+            for _ in 0..32 {
+                if !gate.open() {
+                    break;
+                }
+                let Ok((generation, event)) = input.try_recv() else {
+                    break;
+                };
+                if generation == epoch {
+                    injector.apply(event, rect)?;
+                }
             }
-            let Ok((generation, event)) = input.try_recv() else {
-                break;
-            };
-            if generation == epoch {
-                injector.apply(event, rect)?;
-            }
-        }
+            Ok(())
+        };
+        drain_input()?;
         if gate.open() && frames.capacity() > 0 {
             if let Some(frame) = cap
                 .nv12(4, size)
@@ -491,11 +514,19 @@ fn capture_loop(
             if let Some(frame) = &previous
                 && gate.open()
             {
+                // A new encoder starts with parameter sets and an IDR. Coalesce
+                // decoder feedback and bound recreation under repeated loss.
+                if last_encoder_start.is_none_or(|start| start.elapsed() >= Duration::from_secs(1))
+                    && refresh_frame.swap(false, Ordering::AcqRel)
+                {
+                    encoder = None;
+                }
                 if encoder.is_none() {
                     encoder = Some(
                         h264::Encoder::new(size.0 as u32, size.1 as u32, 2_500_000)
                             .map_err(|_| "software H.264 unavailable")?,
                     );
+                    last_encoder_start = Some(Instant::now());
                 }
                 encoder
                     .as_mut()
@@ -521,8 +552,12 @@ fn capture_loop(
                     .map_err(|_| "could not encode desktop video")?;
             }
         }
-        if let Some(rest) = FRAME.checked_sub(tick.elapsed()) {
-            std::thread::sleep(rest);
+        while let Some(rest) = FRAME.checked_sub(tick.elapsed()) {
+            if !gate.open() {
+                break;
+            }
+            std::thread::sleep(rest.min(Duration::from_millis(4)));
+            drain_input()?;
         }
     }
     Ok(())

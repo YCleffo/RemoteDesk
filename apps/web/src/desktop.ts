@@ -51,6 +51,9 @@ export function startDesktop(deviceId: string, scope: Scope, forceRelay: boolean
     const stats = desktopStatsSampler(() => pc.getStats(), hooks.stats)
     sampler = stats
     const tx = pc.addTransceiver('video', { direction: 'recvonly' })
+    // Interactive video favors a short buffer over smooth playback. This is
+    // a hint, and browsers may keep a larger buffer on a lossy connection.
+    if (tx.receiver && 'jitterBufferTarget' in tx.receiver) tx.receiver.jitterBufferTarget = 60
     const codecs = RTCRtpReceiver.getCapabilities('video')?.codecs.filter(c => c.mimeType.toLowerCase() === 'video/h264' &&
       /(?:^|;\s*)packetization-mode=1(?:;|$)/.test(c.sdpFmtpLine ?? '') &&
       /(?:^|;\s*)profile-level-id=42e01f(?:;|$)/i.test(c.sdpFmtpLine ?? ''))

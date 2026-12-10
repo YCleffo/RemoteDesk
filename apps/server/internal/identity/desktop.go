@@ -380,20 +380,25 @@ func (a *API) createDesktop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rollback(tx)
-	var device string
-	err = tx.QueryRow(r.Context(), `SELECT id::text FROM devices WHERE id::text=$1 AND account_id=$2 AND revoked_at IS NULL FOR UPDATE`, body.Device, p.Account).Scan(&device)
+	var login string
+	var local bool
+	err = tx.QueryRow(r.Context(), `SELECT id::text,COALESCE(local_device_id::text=$2,false) FROM auth_sessions WHERE id=$1 AND revoked_at IS NULL AND expires_at>clock_timestamp() FOR UPDATE`, p.ID, body.Device).Scan(&login, &local)
 	if errors.Is(err, pgx.ErrNoRows) {
-		fail(w, 404, "not_found")
+		fail(w, 401, "unauthenticated")
 		return
 	}
 	if err != nil {
 		internal(w, err)
 		return
 	}
-	var login string
-	err = tx.QueryRow(r.Context(), `SELECT id::text FROM auth_sessions WHERE id=$1 AND revoked_at IS NULL AND expires_at>clock_timestamp() FOR UPDATE`, p.ID).Scan(&login)
+	if local {
+		fail(w, 409, "local_device")
+		return
+	}
+	var device string
+	err = tx.QueryRow(r.Context(), `SELECT id::text FROM devices WHERE id::text=$1 AND account_id=$2 AND revoked_at IS NULL FOR UPDATE`, body.Device, p.Account).Scan(&device)
 	if errors.Is(err, pgx.ErrNoRows) {
-		fail(w, 401, "unauthenticated")
+		fail(w, 404, "not_found")
 		return
 	}
 	if err != nil {
@@ -449,6 +454,7 @@ func (a *API) authorizeDesktop(w http.ResponseWriter, r *http.Request, id, princ
 	err := a.db.QueryRow(r.Context(), `SELECT g.scope,(g.revoked_at IS NULL AND g.expires_at>clock_timestamp()),COALESCE(g.end_reason,'')
 	FROM connection_grants g JOIN devices d ON d.id=g.device_id JOIN auth_sessions s ON s.id=g.auth_session_id
 	WHERE g.id::text=$1 AND `+column+`=$2 AND g.kind='desktop'
+	AND s.local_device_id IS DISTINCT FROM g.device_id
 	AND d.revoked_at IS NULL AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp()`, id, principal).Scan(&scope, &valid, &reason)
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(w, 404, "desktop_ended")

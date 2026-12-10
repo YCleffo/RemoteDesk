@@ -9,6 +9,9 @@ import LocalDataTools from './components/LocalDataTools.vue'
 import DeviceProbe from './components/DeviceProbe.vue'
 import ViewerPanel from './components/ViewerPanel.vue'
 import InstallAction from './components/InstallAction.vue'
+import IconButton from './components/IconButton.vue'
+import SolarIcon from './components/SolarIcon.vue'
+import Disclosure from './components/Disclosure.vue'
 
 const nativeShell = isNativeShell(window.location.search)
 const store = useIdentityStore()
@@ -18,12 +21,34 @@ const password = ref('')
 const register = ref(false)
 const submitting = ref(false)
 const main = ref<HTMLElement | null>(null)
+const profile = ref<HTMLDialogElement | null>(null)
 const now = ref(Date.now())
 const online = ref(navigator.onLine)
+function readLocalProof() {
+  const fragment = window.location.hash
+  if (!fragment.startsWith('#devices?local=')) return ''
+  const value = fragment.slice('#devices?local='.length)
+  window.history.replaceState(null, '', '#devices')
+  return /^[\w-]{43}$/.test(value) ? value : ''
+}
+const localProof = ref(readLocalProof())
+const locatingLocal = ref(false)
 const view = ref(parseView(window.location.hash))
 const selectedDevice = ref('')
+const probeDevice = ref('')
+const localDevice = computed(() => store.devices.find(device => device.local && !device.revoked))
+const activeDevices = computed(() => store.devices.filter(device => !device.revoked))
+const oldDevices = computed(() => store.devices.filter(device => device.revoked))
+const activeGrants = computed(() => store.grants.filter(grant => grant.active && active(grant.expiresAt)))
+const history = computed(() => store.grants.filter(grant => !grant.active || !active(grant.expiresAt)))
+watch([localProof, () => store.account?.id, () => store.busy, online], async ([proof, account, busy, connected]) => {
+  if (!proof || !account || busy || !connected) return
+  locatingLocal.value = true
+  localProof.value = ''
+  try { await store.markBrowser(proof) } finally { locatingLocal.value = false }
+})
 watch([() => store.account?.id, () => store.devices], ([account, devices], [previous]) => {
-  if (!account || account !== previous || !devices.some(device => device.id === selectedDevice.value && !device.revoked)) selectedDevice.value = ''
+  if (!account || account !== previous || !devices.some(device => device.id === selectedDevice.value && !device.revoked && !device.local)) selectedDevice.value = ''
 })
 const viewerSession = ref(false)
 function onViewerSession(active: boolean) {
@@ -32,27 +57,26 @@ function onViewerSession(active: boolean) {
   else if (!active && online.value) void refresh()
 }
 function inspectDevice(id: string) {
-  if (!apiAvailable.value || !store.account || !store.devices.some(d => d.id === id && !d.revoked)) return
+  if (!apiAvailable.value || !store.account || localProof.value || locatingLocal.value || !store.devices.some(d => d.id === id && !d.revoked && !d.local && d.online !== false)) return
   selectedDevice.value = id
   window.location.hash = '#viewer'
 }
 const revalidating = ref(true)
 const apiAvailable = computed(() => online.value && !revalidating.value && !status.loading && status.status !== null)
-const apiLabel = computed(() => !online.value ? 'Нет сети' : (status.loading || revalidating.value) ? 'Проверка API' : apiAvailable.value ? 'API доступен' : 'API недоступен')
+const apiLabel = computed(() => !online.value ? 'Нет сети' : (status.loading || revalidating.value) ? 'Проверяем связь…' : apiAvailable.value ? 'Сервер на связи' : 'Сервер недоступен')
 const workspaceVisible = computed(() => !!store.account && store.initialized && !submitting.value && (online.value || (viewerSession.value && view.value === 'viewer')))
 const canAuthenticate = computed(() => apiAvailable.value && store.initialized && !store.busy && !submitting.value)
 watch(workspaceVisible, (visible) => {
   if (visible) { email.value = ''; password.value = ''; register.value = false }
-  main.value?.focus()
-}, { flush: 'post' })
+  else profile.value?.close()
+})
 const headings = { devices: 'Устройства', viewer: 'Просмотр', diagnostics: 'Диагностика' }
-const subtitles = {
-  devices: 'Подключение и разрешения для ваших компьютеров.',
-  viewer: 'Просмотр экрана и управление с подтверждением на Windows.',
-  diagnostics: 'Проверка API, WebRTC и связи с агентом.',
-}
 let timer: ReturnType<typeof setInterval> | undefined
-function onHash() { view.value = parseView(window.location.hash) }
+function onHash() {
+  const proof = readLocalProof()
+  if (proof) localProof.value = proof
+  view.value = parseView(window.location.hash)
+}
 let networkEpoch = 0
 let refreshPending = false
 let refreshing = false
@@ -125,25 +149,49 @@ async function submit() {
 function revokeDevice(id: string) {
   if (window.confirm('Отозвать устройство и все его разрешения?')) void store.revokeDevice(id)
 }
+function deleteDevice(id: string) {
+  if (window.confirm('Удалить отозванное устройство вместе с его историей?')) void store.deleteRevokedDevice(id)
+}
+function logout() {
+  profile.value?.close()
+  void store.logout()
+}
+function deviceName(id: string) { return store.devices.find(device => device.id === id)?.name ?? 'Устройство удалено' }
 function date(value: string) { return new Date(value).toLocaleString('ru-RU') }
 function active(expiresAt: string) { return Date.parse(expiresAt) > now.value }
 </script>
 
 <template>
-  <div class="shell">
-    <a class="skip-link" href="#main-content" @click.prevent="main?.focus()">К содержимому</a>
-    <header v-show="workspaceVisible" class="app-header">
-      <a class="brand" href="#devices">
-        <span class="brand-icon"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4M8 21h8"/></svg></span>
-        RemoteDesk
+  <div class="shell" :class="{ 'shell-in-session': viewerSession }">
+    <a v-show="!viewerSession" class="skip-link" href="#main-content" @click.prevent="main?.focus({ preventScroll: true })">К содержимому</a>
+    <header v-show="workspaceVisible && !viewerSession" class="app-header">
+      <a class="brand" href="#devices" aria-label="RemoteDesk">
+        <span class="brand-icon"><SolarIcon name="monitor" /></span><span class="brand-name">RemoteDesk</span>
       </a>
+      <nav v-if="workspaceVisible" class="navigation" aria-label="Основная навигация">
+        <a href="#devices" :aria-current="view === 'devices' ? 'page' : undefined" aria-label="Устройства" title="Устройства"><SolarIcon name="monitor" /><span class="nav-label">Устройства</span></a>
+        <a href="#viewer" :aria-current="view === 'viewer' ? 'page' : undefined" aria-label="Просмотр" title="Просмотр"><SolarIcon name="viewer" /><span class="nav-label">Просмотр</span></a>
+        <a href="#diagnostics" :aria-current="view === 'diagnostics' ? 'page' : undefined" aria-label="Диагностика" title="Диагностика"><SolarIcon name="diagnostics" /><span class="nav-label">Диагностика</span></a>
+      </nav>
       <div class="header-tools">
-        <span class="tag" role="status"><span class="dot" :class="{ready: apiAvailable}" aria-hidden="true"></span>{{ apiLabel }}</span>
-        <span v-if="nativeShell" class="tag">Windows</span><InstallAction v-else />
+        <span class="server-indicator" :title="apiLabel" role="status"><span class="dot" :class="{ready: apiAvailable}" aria-hidden="true"></span><span class="sr-only">{{ apiLabel }}</span></span>
+        <IconButton icon="refresh" label="Обновить" :disabled="!online || store.busy || status.loading || revalidating" @click="refresh" />
+        <IconButton icon="profile" label="Открыть профиль" aria-haspopup="dialog" @click="profile?.showModal()" />
       </div>
     </header>
+    <dialog ref="profile" class="profile-dialog" aria-labelledby="profile-title" @click.self="profile?.close()">
+      <div class="profile-content">
+        <div class="toolbar"><h2 id="profile-title">Аккаунт</h2><IconButton icon="close" label="Закрыть профиль" autofocus @click="profile?.close()" /></div>
+        <p class="account-label">{{ store.account?.email }}</p>
+        <div class="actions">
+          <button type="button" :disabled="store.busy" @click="logout"><SolarIcon name="logout" />Выйти</button>
+          <InstallAction v-if="!nativeShell" />
+        </div>
+        <p class="small-note"><a href="https://icon-sets.iconify.design/solar/" target="_blank" rel="noopener noreferrer">Иконки Solar — 480 Design</a> · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a></p>
+      </div>
+    </dialog>
     <main v-if="!workspaceVisible" id="main-content" ref="main" class="auth-main" tabindex="-1">
-      <section class="empty auth-panel" aria-labelledby="auth-title">
+      <section class="auth-panel" aria-labelledby="auth-title">
         <div class="page-heading">
           <h1 id="auth-title">{{ register ? 'Создать аккаунт' : 'Вход в RemoteDesk' }}</h1>
           <p>Подключение к своим компьютерам.</p>
@@ -165,52 +213,60 @@ function active(expiresAt: string) { return Date.parse(expiresAt) > now.value }
       </section>
     </main>
     <div v-else class="shell-body">
-      <nav class="navigation" aria-label="Основная навигация">
-        <a href="#devices" :aria-current="view === 'devices' ? 'page' : undefined"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4M8 21h8"/></svg>Устройства</a>
-        <a href="#viewer" :aria-current="view === 'viewer' ? 'page' : undefined"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3Z"/></svg>Просмотр</a>
-        <a href="#diagnostics" :aria-current="view === 'diagnostics' ? 'page' : undefined"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>Диагностика</a>
-      </nav>
       <main id="main-content" ref="main" class="content" tabindex="-1">
-        <div class="page-heading"><h1>{{ headings[view] }}</h1><p>{{ subtitles[view] }}</p></div>
-        <div v-if="!online" class="notice" role="status">Нет сети. Для доступа к аккаунту требуется подключение к серверу.</div>
-        <div v-else-if="!apiAvailable && !status.loading && !revalidating" class="notice" role="status">Сервер не подтвердил доступность. <button type="button" :disabled="store.busy" @click="refresh">Повторить</button></div>
-        <p v-if="online && store.error" role="alert" class="error">{{ store.error }}</p>
-        <ViewerPanel v-if="view === 'viewer'" v-model:selected="selectedDevice" :signed-in="!!store.account" :online="online" :api-available="apiAvailable" :desktop-available="status.status?.remoteAccess === true" :devices="store.devices" :loading="store.busy || status.loading || revalidating" @session="onViewerSession" @refresh="refresh" />
+        <h1 v-show="!viewerSession" class="sr-only">{{ headings[view] }}</h1>
+        <div v-if="!viewerSession && !online" class="notice" role="status">Нет сети. Для доступа к аккаунту требуется подключение к серверу.</div>
+        <div v-else-if="!viewerSession && !apiAvailable && !status.loading && !revalidating" class="notice" role="status">Сервер не подтвердил доступность. <button type="button" :disabled="store.busy" @click="refresh">Повторить</button></div>
+        <p v-if="!viewerSession && online && store.error" role="alert" class="error">{{ store.error }}</p>
+        <p v-if="!viewerSession && store.localError" class="notice" role="status">{{ store.localError }}</p>
+        <ViewerPanel v-if="view === 'viewer'" v-model:selected="selectedDevice" :signed-in="!!store.account" :online="online" :api-available="apiAvailable" :desktop-available="status.status?.remoteAccess === true" :devices="store.devices" :loading="store.busy || status.loading || revalidating || locatingLocal || !!localProof" @session="onViewerSession" />
         <template v-else-if="view === 'diagnostics'">
-          <div class="status"><span>{{ apiLabel }}</span><button type="button" :disabled="!online || status.loading || store.busy" @click="refresh">Обновить</button></div>
+          <section class="connection-status" aria-label="Состояние подключения">
+            <p><span class="dot" :class="{ready: apiAvailable}" aria-hidden="true"></span><strong>{{ apiLabel }}</strong><span> · {{ activeDevices.filter(d => d.online).length }} из {{ activeDevices.length }} компьютеров в сети</span></p>
+            <p v-if="localDevice">Этот компьютер — {{ localDevice.name }}</p>
+          </section>
           <NetworkProbe />
+          <DeviceProbe v-if="online && apiAvailable && store.account" v-model:selected="probeDevice" />
           <LocalDataTools />
-          <DeviceProbe v-if="online && apiAvailable && store.account" v-model:selected="selectedDevice" />
         </template>
         <p v-else-if="online && revalidating" role="status">Проверка подключения…</p>
         <template v-else-if="online && apiAvailable && store.account">
-            <div class="status"><span class="account-label">{{ store.account.email }}</span><div class="actions"><button type="button" :disabled="store.busy || status.loading" @click="refresh">Обновить</button><button type="button" :disabled="store.busy" @click="store.logout()">Выйти</button></div></div>
-            <section class="empty" aria-labelledby="devices-title">
-              <div class="toolbar"><h2 id="devices-title">Мои устройства</h2><button class="primary" :disabled="store.busy" @click="store.generateEnrollment()">Код привязки</button></div>
+            <section class="device-list" aria-labelledby="devices-title">
+              <div class="toolbar"><h2 id="devices-title">Мои компьютеры</h2><IconButton class="primary" icon="add" label="Код привязки" :disabled="store.busy" @click="store.generateEnrollment()" /></div>
               <div v-if="store.enrollment" class="code">
                 <p v-if="active(store.enrollment.expiresAt)">Одноразовый код (до {{ date(store.enrollment.expiresAt) }}). Вводите только на своём устройстве. Для привязки используйте CLI агента.</p>
                 <p v-else>Код истёк.</p>
                 <code v-if="active(store.enrollment.expiresAt)">{{ store.enrollment.code }}</code>
-                <button :disabled="store.busy" @click="store.cancelEnrollment()">Отменить код</button>
+                <IconButton icon="close" label="Отменить код" :disabled="store.busy" @click="store.cancelEnrollment()" />
               </div>
-              <p v-if="!store.devices.length">Нет зарегистрированных устройств. Создайте код привязки, чтобы добавить свой компьютер.</p>
-              <article v-for="device in store.devices" :key="device.id" class="device">
-                <div><strong>{{ device.name }}</strong><p>{{ device.revoked ? 'Доступ отозван' : device.online ? 'Агент был в сети при обновлении' : 'Зарегистрировано' }} · {{ date(device.createdAt) }}</p></div>
-                <div v-if="!device.revoked" class="actions">
-                  <button :disabled="store.busy" @click="inspectDevice(device.id)">Открыть рабочий стол</button>
-                  <button :disabled="store.busy" @click="revokeDevice(device.id)">Отозвать</button>
+              <p v-if="!activeDevices.length">Пока нет привязанных компьютеров. Для первого компьютера создайте код привязки.</p>
+              <article v-for="device in activeDevices" :key="device.id" class="device" :class="{ 'local-device': device.local }">
+                <div class="device-summary"><span class="device-icon"><SolarIcon name="monitor" /></span><div><strong>{{ device.name }}</strong> <span v-if="device.local" class="tag">Этот компьютер</span>
+                  <p><span class="dot" :class="{ready: device.online}" aria-hidden="true"></span>{{ device.online === false ? 'Не в сети' : device.online ? 'В сети' : 'Статус неизвестен' }}<template v-if="device.local"> · подключение к себе недоступно</template></p></div>
+                </div>
+                <div class="actions">
+                  <IconButton v-if="!device.local" icon="viewer" label="Открыть рабочий стол" :disabled="store.busy || locatingLocal || !!localProof || device.online === false" @click="inspectDevice(device.id)" />
+                  <IconButton icon="shield" label="Отозвать доступ" :disabled="store.busy" @click="revokeDevice(device.id)" />
                 </div>
               </article>
+              <p v-if="activeDevices.length && !localDevice && !locatingLocal" class="small-note">Чтобы отметить этот ПК, откройте сайт через RemoteDesk рядом с часами.</p>
             </section>
-            <section class="empty" aria-labelledby="grants-title">
-              <h2 id="grants-title">Разрешения на подключение</h2>
-              <p>Разрешение на рабочий стол требует подтверждения на компьютере. Отзыв прекращает и уже открытый сеанс.</p>
-              <p v-if="!store.grants.length">Нет разрешений.</p>
-              <article v-for="grant in store.grants" :key="grant.id" class="device">
-                <div><strong>{{ store.devices.find(d => d.id === grant.deviceId)?.name ?? grant.deviceId }}</strong><p>{{ grant.kind === 'desktop' ? 'Рабочий стол' : 'Диагностика' }} · {{ grant.scope === 'view' ? 'Просмотр' : 'Управление' }} · {{ grant.active && active(grant.expiresAt) ? 'Действует' : 'Не действует' }} · {{ date(grant.expiresAt) }}</p></div>
-                <button v-if="grant.active && active(grant.expiresAt)" :disabled="store.busy" @click="store.revokeGrant(grant.id)">Отозвать</button>
+            <section v-if="activeGrants.length" class="device-list" aria-label="Активные разрешения">
+              <h2>Активные разрешения</h2>
+              <article v-for="grant in activeGrants" :key="grant.id" class="device">
+                <div><strong>{{ deviceName(grant.deviceId) }}</strong><p>{{ grant.kind === 'diagnostic' ? 'Диагностика' : grant.scope === 'view' ? 'Просмотр' : 'Управление' }} · до {{ date(grant.expiresAt) }}</p></div>
+                <IconButton icon="shield" label="Отозвать разрешение" :disabled="store.busy" @click="store.revokeGrant(grant.id)" />
               </article>
             </section>
+            <Disclosure v-if="history.length" class="workspace-row history" icon="viewer" :label="`Завершённые подключения (${history.length})`">
+              <article v-for="grant in history" :key="grant.id" class="device">
+                <div><strong>{{ deviceName(grant.deviceId) }}</strong><p>{{ grant.kind === 'diagnostic' ? 'Диагностика' : grant.scope === 'view' ? 'Просмотр' : 'Управление' }} · {{ date(grant.createdAt ?? grant.expiresAt) }}</p></div>
+                <IconButton icon="trash" label="Убрать из истории" :disabled="store.busy" @click="store.hideGrant(grant.id)" />
+              </article>
+            </Disclosure>
+            <Disclosure v-if="oldDevices.length" class="workspace-row retired-devices" icon="shield" :label="`Отозванные устройства (${oldDevices.length})`">
+              <article v-for="device in oldDevices" :key="device.id" class="device"><div><strong>{{ device.name }}</strong><p>Доступ отозван</p></div><IconButton icon="trash" label="Удалить устройство" :disabled="store.busy" @click="deleteDevice(device.id)" /></article>
+            </Disclosure>
         </template>
       </main>
     </div>

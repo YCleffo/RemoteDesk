@@ -1,3 +1,8 @@
 [workspace]
 members = ["apps/agent-windows", "apps/native"]
 resolver = "2"
+
+# Autostart uses the dev agent during local LAN testing. Keep capture and pixel
+# conversion optimized without changing the dev profile of the other apps.
+[profile.dev.package.remotedesk-agent]
+opt-level = 2

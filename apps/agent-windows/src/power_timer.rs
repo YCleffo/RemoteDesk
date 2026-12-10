@@ -10,9 +10,9 @@ pub enum Action {
 impl Action {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Shutdown => "Shutdown",
-            Self::Restart => "Restart",
-            Self::Hibernate => "Hibernate",
+            Self::Shutdown => "Выключение",
+            Self::Restart => "Перезагрузка",
+            Self::Hibernate => "Гибернация",
         }
     }
 }

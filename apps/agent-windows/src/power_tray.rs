@@ -76,7 +76,7 @@ pub fn disable() {
 pub fn cancel_for_transition() {
     STATE.with_borrow_mut(|s| {
         if s.scheduler.cancel() {
-            s.message = "Power timer cancelled after power transition".into();
+            s.message = "Таймер отменён при изменении состояния питания".into();
         }
     });
 }
@@ -89,18 +89,18 @@ fn status(s: &Ui) -> String {
     if let Some((action, left)) = s.scheduler.remaining(Instant::now()) {
         let seconds = left.as_secs() + u64::from(left.subsec_nanos() != 0);
         format!(
-            "{} in {:02}:{:02}:{:02}",
+            "{} через {:02}:{:02}:{:02}",
             action.label(),
             seconds / 3600,
             (seconds / 60) % 60,
             seconds % 60
         )
     } else if s.child.is_some() {
-        "Power action submitted to Windows".into()
+        "Команда питания отправлена в Windows".into()
     } else if !s.message.is_empty() {
         s.message.clone()
     } else {
-        "No power timer".into()
+        "Таймер питания не задан".into()
     }
 }
 fn wide(text: &str) -> Vec<u16> {
@@ -127,13 +127,13 @@ pub fn append_items(menu: HMENU) -> windows::core::Result<()> {
         append(
             menu,
             SCHEDULE as usize,
-            "Power timer...",
+            "Настроить таймер питания…",
             s.scheduler.remaining(Instant::now()).is_none() && s.child.is_none() && !s.prompting,
         )?;
         append(
             menu,
             CANCEL as usize,
-            "Cancel power timer",
+            "Отменить таймер питания",
             s.scheduler.remaining(Instant::now()).is_some(),
         )
     })
@@ -173,9 +173,9 @@ fn prompt(hwnd: HWND) -> Option<(Action, u64)> {
     let action = match choose(
         hwnd,
         &[
-            (10, "Shutdown".into(), true),
-            (11, "Restart".into(), true),
-            (12, "Hibernate".into(), hibernate_available()),
+            (10, "Выключение".into(), true),
+            (11, "Перезагрузка".into(), true),
+            (12, "Гибернация".into(), hibernate_available()),
         ],
     )? {
         10 => Action::Shutdown,
@@ -185,14 +185,14 @@ fn prompt(hwnd: HWND) -> Option<(Action, u64)> {
     };
     let durations = PRESETS
         .iter()
-        .map(|m| (*m as usize, format!("{m} minutes"), true))
+        .map(|m| (*m as usize, format!("{m} мин"), true))
         .collect::<Vec<_>>();
     let minutes = choose(hwnd, &durations)? as u64;
     if !PRESETS.contains(&minutes) {
         return None;
     }
     let text = wide(&format!(
-        "{} this computer in {minutes} minutes? Save your work. The timer can be cancelled in the tray. It is cancelled if the tray exits or Windows locks.",
+        "{} через {minutes} мин? Сохраните работу. Таймер можно отменить в трее. При выходе из RemoteDesk или блокировке Windows он отменится.",
         action.label()
     ));
     // SAFETY: visible local confirmation with No selected by default.
@@ -200,7 +200,7 @@ fn prompt(hwnd: HWND) -> Option<(Action, u64)> {
         MessageBoxW(
             Some(hwnd),
             PCWSTR(text.as_ptr()),
-            w!("RemoteDesk power timer"),
+            w!("RemoteDesk — таймер питания"),
             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
         )
     } == IDYES;
@@ -210,7 +210,7 @@ pub fn handle(hwnd: HWND, selection: i32) {
     if selection == CANCEL {
         STATE.with_borrow_mut(|s| {
             if s.enabled && s.scheduler.cancel() {
-                s.message = "Power timer cancelled".into();
+                s.message = "Таймер питания отменён".into();
             }
         });
     } else if selection == SCHEDULE {
@@ -284,16 +284,16 @@ pub fn tick(hwnd: HWND) {
                 Ok(Some(result)) => {
                     s.child = None;
                     s.message = if result.success() {
-                        "Power action accepted by Windows"
+                        "Windows приняла команду питания"
                     } else {
-                        "Power action failed or unavailable"
+                        "Не удалось выполнить команду питания"
                     }
                     .into();
                 }
                 Ok(None) => {}
                 Err(_) => {
                     s.child = None;
-                    s.message = "Power action status unavailable".into();
+                    s.message = "Состояние команды питания неизвестно".into();
                 }
             }
         }
@@ -301,14 +301,14 @@ pub fn tick(hwnd: HWND) {
             Tick::Due(action) => match dispatch(action) {
                 Ok(child) => {
                     s.child = Some(child);
-                    s.message = "Power action submitted to Windows".into();
+                    s.message = "Команда питания отправлена в Windows".into();
                 }
-                Err(_) => s.message = "Power action failed or unavailable".into(),
+                Err(_) => s.message = "Не удалось выполнить команду питания".into(),
             },
-            Tick::Expired => s.message = "Stale power timer cancelled".into(),
+            Tick::Expired => s.message = "Просроченный таймер отменён".into(),
             _ => {}
         }
-        Some(format!("RemoteDesk - access off - {}", status(s)))
+        Some(format!("RemoteDesk · доступ выключен · {}", status(s)))
     });
     if let Some(tooltip) = tooltip {
         let mut data = NOTIFYICONDATAW {

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 
 const base = process.env.REMOTEDESK_TEST_URL
 if (process.env.GITHUB_ACTIONS !== 'true' || process.env.REMOTEDESK_TEST_PROJECT !== 'remotedesk-ci' || base !== 'http://127.0.0.1:18780') throw new Error('CI-only integration fixture')
@@ -195,4 +195,58 @@ test('attended desktop signaling, lease and revocation use the existing identity
   assert.equal((await call('/agent/desktop/'+view.id,{method:'DELETE',...agent})).status,204)
   assert.equal((await call('/agent/desktop/'+view.id,{method:'DELETE',...agent})).status,204)
   assert.equal((await post('/desktop/'+view.id,{})).body.error,'desktop_denied')
+})
+
+test('one row per installation, local browser lockout and owner-only cleanup', { timeout: 25000 }, async () => {
+  const owner=await account(), stranger=await account(), cookie=owner.cookie
+  const otherBrowser=await call('/auth/login',{method:'POST',body:{email:owner.email,password:owner.password}})
+  assert.equal(otherBrowser.status,200)
+  const post=(path,body,credentials={cookie})=>call(path,{method:'POST',body,...credentials})
+  const remove=(path,c=cookie)=>call(path,{method:'DELETE',cookie:c})
+  const installation=randomBytes(32).toString('hex')
+  async function enroll(id, token) {
+    const code=await post('/enrollments')
+    assert.equal(code.status,201)
+    const result=await post('/devices/claim',{code:code.body.code,name:'Same name',...(id ? {installation:id} : {})}, {token})
+    assert.equal(result.status,201)
+    return result.body
+  }
+  const legacy=await enroll()
+  const first=await enroll(installation,legacy.deviceToken)
+  assert.equal(first.id,legacy.id,'Legacy credential upgrades its own row')
+  assert.equal((await call('/agent/me',{token:legacy.deviceToken})).status,401)
+  const second=await enroll(installation)
+  assert.equal(second.id,first.id,'Re-enrollment retains the device ID')
+  assert.equal((await call('/agent/me',{token:first.deviceToken})).status,401)
+  const namesake=await enroll(randomBytes(32).toString('hex'))
+  assert.notEqual(namesake.id,second.id,'Names are not hardware identity')
+  const agent={token:second.deviceToken}
+  const denied=await post('/agent/browser-proof',{},agent)
+  assert.equal(denied.status,200)
+  assert.equal((await post('/browser/device',denied.body,{cookie:stranger.cookie})).status,404)
+  const proof=await post('/agent/browser-proof',{},agent)
+  assert.equal((await post('/browser/device',proof.body)).status,204)
+  assert.equal((await post('/browser/device',proof.body)).status,404)
+  assert.equal((await call('/devices',{cookie})).body.find(d=>d.id===second.id).local,true)
+  assert.notEqual((await call('/devices',{cookie:otherBrowser.cookie})).body.find(d=>d.id===second.id).local,true)
+  const offer=[
+    'v=0','o=- 1 1 IN IP4 0.0.0.0','s=-','t=0 0','m=video 9 UDP/TLS/RTP/SAVPF 102',
+    'c=IN IP4 0.0.0.0','a=mid:0','a=recvonly','a=setup:actpass','a=ice-ufrag:synthetic',
+    'a=ice-pwd:synthetic-password','a=fingerprint:sha-256 '+Array(32).fill('AA').join(':'),'a=rtpmap:102 H264/90000','',
+  ].join('\r\n')
+  const desktop={id:randomUUID(),deviceId:second.id,scope:'view',offer}
+  assert.equal((await post('/agent/desktop',{},agent)).status,204)
+  assert.equal((await post('/desktop',desktop)).body.error,'local_device')
+  assert.equal((await post('/desktop',desktop,{cookie:otherBrowser.cookie})).status,201)
+  assert.equal((await remove('/grants/'+desktop.id+'/history')).status,409)
+  assert.equal((await remove('/grants/'+desktop.id+'/history',stranger.cookie)).status,404)
+  assert.equal((await remove('/desktop/'+desktop.id,otherBrowser.cookie)).status,204)
+  assert.equal((await remove('/grants/'+desktop.id+'/history')).status,204)
+  assert.equal((await call('/grants',{cookie})).body.some(g=>g.id===desktop.id),false)
+  assert.equal((await post('/desktop',desktop,{cookie:otherBrowser.cookie})).status,409,'Hiding history must not allow replay')
+  assert.equal((await remove('/devices/'+second.id+'/record')).status,404)
+  assert.equal((await remove('/devices/'+second.id)).status,204)
+  assert.equal((await remove('/devices/'+second.id+'/record',stranger.cookie)).status,404)
+  assert.equal((await remove('/devices/'+second.id+'/record')).status,204)
+  assert.deepEqual((await call('/devices',{cookie})).body.map(d=>d.id),[namesake.id])
 })

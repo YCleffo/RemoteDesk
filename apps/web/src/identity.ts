@@ -1,9 +1,9 @@
 import { defineStore } from 'pinia'
 
 type Account = { id: string; email: string }
-export type Device = { id: string; name: string; createdAt: string; revoked: boolean; online?: boolean }
+export type Device = { id: string; name: string; createdAt: string; revoked: boolean; online?: boolean; local?: boolean }
 type Enrollment = { id: string; code: string; expiresAt: string }
-export type Grant = { id: string; deviceId: string; scope: 'view' | 'control'; expiresAt: string; active: boolean; kind?: 'desktop' | 'diagnostic' }
+export type Grant = { id: string; deviceId: string; scope: 'view' | 'control'; createdAt?: string; expiresAt: string; active: boolean; kind?: 'desktop' | 'diagnostic' }
 export class ApiError extends Error {
   constructor(public status: number, public code: string) { super(code) }
 }
@@ -28,17 +28,19 @@ function errorMessage(error: unknown): string {
     session_limit: 'Достигнут лимит активных сессий. Выйдите на другом устройстве или дождитесь истечения сессии.',
     rate_limited: 'Слишком много запросов. Повторите позже.',
     not_found: 'Объект не найден или уже отозван.',
+    grant_active: 'Сеанс ещё действует. Сначала завершите его.',
+    browser_proof_invalid: 'Не удалось определить этот ПК. Откройте сайт заново из меню RemoteDesk рядом с часами.',
   }
   return error instanceof ApiError ? messages[error.code] ?? 'Запрос не выполнен.' : 'Сервер недоступен.'
 }
 export const useIdentityStore = defineStore('identity', {
   state: () => ({
     account: null as Account | null, devices: [] as Device[], grants: [] as Grant[],
-    enrollment: null as Enrollment | null, busy: false, initialized: false, error: '',
+    enrollment: null as Enrollment | null, busy: false, initialized: false, error: '', localError: '',
   }),
   actions: {
     clear() {
-      this.account = null; this.devices = []; this.grants = []; this.enrollment = null
+      this.account = null; this.devices = []; this.grants = []; this.enrollment = null; this.localError = ''
     },
     async run(fn: () => Promise<void>) {
       if (this.busy) return
@@ -90,6 +92,19 @@ export const useIdentityStore = defineStore('identity', {
     },
     async revokeGrant(id: string) {
       await this.run(async () => { await request('/grants/' + id, 'DELETE'); await this.load() })
+    },
+    async deleteRevokedDevice(id: string) {
+      await this.run(async () => { await request('/devices/' + id + '/record', 'DELETE'); await this.load() })
+    },
+    async hideGrant(id: string) {
+      await this.run(async () => { await request('/grants/' + id + '/history', 'DELETE'); await this.load() })
+    },
+    async markBrowser(proof: string) {
+      this.localError = ''
+      await this.run(async () => {
+        try { await request('/browser/device', 'POST', { proof }); await this.load() }
+        catch (e) { this.localError = errorMessage(e) }
+      })
     },
   },
 })

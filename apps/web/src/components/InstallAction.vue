@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, shallowRef, ref } from 'vue'
 import type { InstallPrompt } from '../pwa'
+import SolarIcon from './SolarIcon.vue'
 const pending = shallowRef<InstallPrompt | null>(null)
 const busy = ref(false)
 const message = ref('')
@@ -34,7 +35,7 @@ async function install() {
 </script>
 <template>
   <div class="install-action">
-    <button v-if="pending || busy" type="button" :disabled="busy" @click="install">Установить</button>
+    <button v-if="pending || busy" type="button" :disabled="busy" @click="install"><SolarIcon name="download" />Установить</button>
     <span v-if="message" role="status">{{ message }}</span>
   </div>
 </template>

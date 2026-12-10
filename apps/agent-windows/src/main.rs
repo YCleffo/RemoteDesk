@@ -29,6 +29,10 @@ mod power_tray;
 mod session;
 #[cfg(windows)]
 mod tray;
+#[cfg(windows)]
+mod tray_icon;
+#[cfg(windows)]
+mod tray_notice;
 #[cfg(all(windows, test))]
 mod video_test;
 
@@ -76,7 +80,11 @@ fn run() -> Result<(), String> {
                 return Err("Windows is required".into());
             }
         }
-        Command::Host { display } => {
+        Command::Host {
+            display,
+            origin,
+            background,
+        } => {
             #[cfg(windows)]
             {
                 session::require_default_desktop()?;
@@ -88,13 +96,19 @@ fn run() -> Result<(), String> {
                     )
                 }
                 .map_err(|_| "could not enable physical monitor coordinates")?;
-                let api = desktop_host::HostApi::new()?;
+                let api = desktop_host::HostApi::new(origin.as_deref())?;
+                if background {
+                    // SAFETY: this only detaches the current process from its console.
+                    // Task Scheduler runs this executable directly, with no wrapper process.
+                    unsafe { windows::Win32::System::Console::FreeConsole() }
+                        .map_err(|_| "could not detach RemoteDesk from the console")?;
+                }
                 tray::run(None, Some((desktop_host::Host::new(display), api)))
                     .map_err(|e| e.to_string())?;
             }
             #[cfg(not(windows))]
             {
-                let _ = display;
+                let _ = (display, origin, background);
                 return Err("Windows is required".into());
             }
         }
