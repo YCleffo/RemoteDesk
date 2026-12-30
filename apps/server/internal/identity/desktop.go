@@ -101,6 +101,7 @@ type desktopExchange struct {
 	offerHash                                  [32]byte
 	device, login, scope                       string
 	consentBy, negotiateBy, browserBy, agentBy time.Time
+	steadyAfter                                time.Time
 	local, remote                              []candidate
 	established, connected                     bool
 	restart                                    desktopRestart
@@ -129,9 +130,11 @@ func sooner(a, b time.Time) time.Time {
 }
 
 type desktopSnapshot struct {
-	RestartCapable bool  `json:"restartCapable,omitempty"`
-	ICEGeneration  uint8 `json:"iceGeneration,omitempty"`
-	DirectOnly     bool  `json:"directOnly,omitempty"`
+	PollAfterMillis int    `json:"pollAfterMs,omitempty"`
+	RelayPressure   uint32 `json:"relayPressure,omitempty"`
+	RestartCapable  bool   `json:"restartCapable,omitempty"`
+	ICEGeneration   uint8  `json:"iceGeneration,omitempty"`
+	DirectOnly      bool   `json:"directOnly,omitempty"`
 	DesktopRights
 	MediaVersion uint8  `json:"mediaVersion,omitempty"`
 	Encoder      string `json:"encoder,omitempty"`
@@ -151,6 +154,12 @@ type desktopSnapshot struct {
 func (s *signalStore) deleteDesktop(id string) {
 	if v, ok := s.items[id]; ok && v.desktop != nil {
 		v.timer.Stop()
+		d := v.desktop
+		delete(s.byDevice, d.device)
+		delete(s.byLogin[d.login], id)
+		if len(s.byLogin[d.login]) == 0 {
+			delete(s.byLogin, d.login)
+		}
 		delete(s.items, id)
 	}
 }
@@ -164,23 +173,23 @@ func (s *signalStore) dropParticipant(id string, device bool) {
 	defer s.mu.Unlock()
 	if device {
 		delete(s.presence, id)
+		s.deleteDesktop(s.byDevice[id])
+		return
 	}
-	for key, v := range s.items {
-		if d := v.desktop; d != nil && ((device && d.device == id) || (!device && d.login == id)) {
-			s.deleteDesktop(key)
-		}
+	for key := range s.byLogin[id] {
+		s.deleteDesktop(key)
 	}
 }
 func (s *signalStore) desktopExists(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.purge()
+	s.expire(id)
 	return s.items[id].desktop != nil
 }
 func (s *signalStore) desktopRights(id string) (DesktopRights, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.purge()
+	s.expire(id)
 	if d := s.items[id].desktop; d != nil {
 		return d.rights, true
 	}
@@ -189,14 +198,14 @@ func (s *signalStore) desktopRights(id string) (DesktopRights, bool) {
 func (s *signalStore) desktopReplayMatches(id, offer string, rights DesktopRights, directOnly bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.purge()
+	s.expire(id)
 	d := s.items[id].desktop
 	return d != nil && d.rights == rights && d.directOnly == directOnly && d.offerHash == sha256.Sum256([]byte(offer))
 }
 func (s *signalStore) desktopICEPolicy(id string) (expires time.Time, directOnly, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.purge()
+	s.expire(id)
 	v := s.items[id]
 	return v.Expires, v.desktop != nil && v.desktop.directOnly, v.desktop != nil
 }
@@ -212,7 +221,7 @@ func (s *signalStore) desktopPresence(device string) (bool, HostFeatures) {
 func (s *signalStore) timerDesktop(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.purge()
+	s.expire(id)
 	if v := s.items[id]; v.desktop != nil {
 		now := time.Now()
 		next := sooner(v.Expires, v.desktop.deadline())
@@ -229,7 +238,16 @@ func (s *signalStore) timerDesktop(id string) {
 func (s *signalStore) createDesktop(g Grant, login, offer string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.purge()
+	s.expire(g.ID)
+	if _, exists := s.items[g.ID]; exists {
+		return 409
+	}
+	if id, ok := s.byDevice[g.DeviceID]; ok {
+		s.expire(id)
+	}
+	for id := range s.byLogin[login] {
+		s.expire(id)
+	}
 	now := time.Now()
 	if !s.presence[g.DeviceID].until.After(now) {
 		return 503
@@ -237,23 +255,21 @@ func (s *signalStore) createDesktop(g Grant, login, offer string) int {
 	if !g.Data.valid(g.Scope) || !s.presence[g.DeviceID].features.supports(g.DesktopRights) {
 		return 422
 	}
-	if len(s.items) >= maxSignals {
+	if _, busy := s.byDevice[g.DeviceID]; busy {
+		return 409
+	}
+	if len(s.byLogin[login]) >= 4 || s.full(true) {
 		return 429
 	}
-	perLogin := 0
-	for _, v := range s.items {
-		if v.desktop != nil {
-			if v.desktop.device == g.DeviceID {
-				return 409
-			}
-			if v.desktop.login == login {
-				perLogin++
-			}
-		}
+	if s.byDevice == nil {
+		s.byDevice = make(map[string]string)
+		s.byLogin = make(map[string]map[string]struct{})
 	}
-	if perLogin >= 4 {
-		return 429
+	if s.byLogin[login] == nil {
+		s.byLogin[login] = make(map[string]struct{})
 	}
+	s.byDevice[g.DeviceID] = g.ID
+	s.byLogin[login][g.ID] = struct{}{}
 	if s.items == nil {
 		s.items = make(map[string]exchange)
 	}
@@ -270,21 +286,26 @@ func (s *signalStore) createDesktop(g Grant, login, offer string) int {
 func (s *signalStore) discover(device string, features HostFeatures) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.purge()
 	now := time.Now()
-	for id, host := range s.presence {
-		if !host.until.After(now) {
-			delete(s.presence, id)
+	if !now.Before(s.nextPresenceSweep) {
+		for id, host := range s.presence {
+			// A pending consent can outlive presence. Keep its slot reserved
+			// so approval cannot overflow maxHosts or lose advertised features.
+			if _, reserved := s.byDevice[id]; !reserved && !host.until.After(now) {
+				delete(s.presence, id)
+			}
 		}
+		s.nextPresenceSweep = now.Add(time.Second)
 	}
 	if s.presence == nil {
 		s.presence = make(map[string]hostPresence)
 	}
-	if len(s.presence) < 512 || s.presence[device].until.After(now) {
+	if _, ok := s.presence[device]; ok || len(s.presence) < maxHosts {
 		s.presence[device] = hostPresence{now.Add(desktopLease), features}
 	}
-	for id, v := range s.items {
-		if d := v.desktop; d != nil && d.device == device && d.agentBy.IsZero() && features.supports(d.rights) {
+	if id, ok := s.byDevice[device]; ok {
+		s.expire(id)
+		if d := s.items[id].desktop; d != nil && d.agentBy.IsZero() && features.supports(d.rights) {
 			return id
 		}
 	}
@@ -395,7 +416,7 @@ func (u desktopUpdate) valid(agent bool) bool {
 func (s *signalStore) exchangeDesktop(id string, agent bool, update desktopUpdate) (desktopSnapshot, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.purge()
+	s.expire(id)
 	v := s.items[id]
 	d := v.desktop
 	if d == nil {
@@ -489,6 +510,15 @@ func (s *signalStore) exchangeDesktop(id string, agent bool, update desktopUpdat
 		}
 		snap.LeaseMillis = time.Until(sooner(v.Expires, d.deadline())).Milliseconds()
 	}
+	// The ICE retention window is independent of polling. Keep fast polling
+	// until the connection and any new candidates or display changes settle.
+	if !d.connected || !d.restart.until.IsZero() || d.monitor != d.shownMonitor || len(update.Candidates) > 0 {
+		d.steadyAfter = time.Time{}
+	} else if d.steadyAfter.IsZero() {
+		d.steadyAfter = now.Add(3 * time.Second)
+	} else if !now.Before(d.steadyAfter) && snap.LeaseMillis >= 4000 {
+		snap.PollAfterMillis = 1100
+	}
 	if agent {
 		snap.Monitor = d.monitor
 		snap.Offer = v.Offer
@@ -547,7 +577,7 @@ func (a *API) createDesktop(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &body) {
 		return
 	}
-	if body.Monitors == 1 || body.Monitors > maxMonitors || !body.Data.valid(body.Scope) || !uuidText.MatchString(body.ID) || (body.Scope != "view" && body.Scope != "control") || !validDesktopSDP(body.Offer, body.Scope, false, body.Audio) {
+	if body.Monitors == 1 || body.Monitors > maxMonitors || !body.Data.valid(body.Scope) || !uuidText.MatchString(body.ID) || !uuidText.MatchString(body.Device) || (body.Scope != "view" && body.Scope != "control") || !validDesktopSDP(body.Offer, body.Scope, false, body.Audio) {
 		fail(w, 400, "invalid_desktop_request")
 		return
 	}
@@ -559,7 +589,7 @@ func (a *API) createDesktop(w http.ResponseWriter, r *http.Request) {
 	defer rollback(tx)
 	var login string
 	var local bool
-	err = tx.QueryRow(r.Context(), `SELECT id::text,COALESCE(local_device_id::text=$2,false) FROM auth_sessions WHERE id=$1 AND revoked_at IS NULL AND expires_at>clock_timestamp() FOR UPDATE`, p.ID, body.Device).Scan(&login, &local)
+	err = tx.QueryRow(r.Context(), `SELECT id::text,COALESCE(local_device_id=$2::uuid,false) FROM auth_sessions WHERE id=$1 AND revoked_at IS NULL AND expires_at>clock_timestamp() FOR UPDATE`, p.ID, body.Device).Scan(&login, &local)
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(w, 401, "unauthenticated")
 		return
@@ -573,7 +603,7 @@ func (a *API) createDesktop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var device string
-	err = tx.QueryRow(r.Context(), `SELECT id::text FROM devices WHERE id::text=$1 AND account_id=$2 AND revoked_at IS NULL FOR UPDATE`, body.Device, p.Account).Scan(&device)
+	err = tx.QueryRow(r.Context(), `SELECT id::text FROM devices WHERE id=$1::uuid AND account_id=$2 AND revoked_at IS NULL FOR UPDATE`, body.Device, p.Account).Scan(&device)
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(w, 404, "not_found")
 		return
@@ -624,25 +654,56 @@ func (a *API) createDesktop(w http.ResponseWriter, r *http.Request) {
 	respond(w, 201, g)
 }
 
-func (a *API) authorizeDesktop(w http.ResponseWriter, r *http.Request, id, principal string, agent bool) (string, bool) {
+// A renewal reads the caller, both live participants and the grant in one
+// statement. A left join distinguishes an invalid identity from an ended grant.
+// Discovery has already authenticated its device in the same request.
+func (a *API) authorizeDesktop(w http.ResponseWriter, r *http.Request, id string, agent bool, discovered string) (string, string, bool) {
 	column := "g.auth_session_id"
+	lookup := "SELECT id FROM auth_sessions WHERE token_hash=$2 AND revoked_at IS NULL AND expires_at>clock_timestamp()"
+	var key any
 	if agent {
 		column = "g.device_id"
+		if discovered != "" {
+			lookup = "SELECT $2::uuid AS id"
+			key = discovered
+		} else {
+			token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if !ok || !validToken(token) {
+				fail(w, 401, "unauthenticated")
+				return "", "", false
+			}
+			lookup = "SELECT id FROM devices WHERE token_hash=$2 AND revoked_at IS NULL"
+			key = digest(token)
+		}
+	} else {
+		c, err := r.Cookie(cookieName)
+		if err != nil || !validToken(c.Value) {
+			fail(w, 401, "unauthenticated")
+			return "", "", false
+		}
+		key = digest(c.Value)
 	}
-	var scope, reason string
+	var grant any
+	if uuidText.MatchString(id) {
+		grant = id
+	}
+	var principal, scope, reason string
 	var valid bool
-	err := a.db.QueryRow(r.Context(), `SELECT g.scope,(g.revoked_at IS NULL AND g.expires_at>clock_timestamp()),COALESCE(g.end_reason,'')
-	FROM connection_grants g JOIN devices d ON d.id=g.device_id JOIN auth_sessions s ON s.id=g.auth_session_id
-	WHERE g.id::text=$1 AND `+column+`=$2 AND g.kind='desktop'
-	AND s.local_device_id IS DISTINCT FROM g.device_id
-	AND d.revoked_at IS NULL AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp()`, id, principal).Scan(&scope, &valid, &reason)
+	err := a.db.QueryRow(r.Context(), `SELECT p.id::text, COALESCE(g.scope,''), COALESCE(g.revoked_at IS NULL AND g.expires_at>clock_timestamp(),false), COALESCE(g.end_reason,'')
+ FROM (`+lookup+`) p
+ LEFT JOIN (connection_grants g
+ JOIN devices d ON d.id=g.device_id AND d.account_id=g.account_id
+ JOIN auth_sessions s ON s.id=g.auth_session_id AND s.account_id=g.account_id)
+ ON g.id=$1::uuid AND `+column+`=p.id AND g.kind='desktop'
+ AND s.local_device_id IS DISTINCT FROM g.device_id
+ AND d.revoked_at IS NULL AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp()`, grant, key).Scan(&principal, &scope, &valid, &reason)
 	if errors.Is(err, pgx.ErrNoRows) {
-		fail(w, 404, "desktop_ended")
-		return "", false
+		fail(w, 401, "unauthenticated")
+		return "", "", false
 	}
 	if err != nil {
 		internal(w, err)
-		return "", false
+		return "", "", false
 	}
 	if !valid {
 		if reason == "denied" && !agent {
@@ -650,9 +711,9 @@ func (a *API) authorizeDesktop(w http.ResponseWriter, r *http.Request, id, princ
 		} else {
 			fail(w, 404, "desktop_ended")
 		}
-		return "", false
+		return "", "", false
 	}
-	return scope, true
+	return principal, scope, true
 }
 
 func (a *API) desktopPrincipal(w http.ResponseWriter, r *http.Request, agent bool) (string, bool) {
@@ -681,7 +742,7 @@ func (a *API) discoverDesktop(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
 		return
 	}
-	if _, ok = a.authorizeDesktop(w, r, id, device, true); !ok {
+	if _, _, ok = a.authorizeDesktop(w, r, id, true, device); !ok {
 		return
 	}
 	snap, code := a.signals.exchangeDesktop(id, true, desktopUpdate{})
@@ -694,12 +755,8 @@ func (a *API) discoverDesktop(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) updateDesktop(agent bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		principal, ok := a.desktopPrincipal(w, r, agent)
-		if !ok {
-			return
-		}
 		id := chi.URLParam(r, "id")
-		scope, ok := a.authorizeDesktop(w, r, id, principal, agent)
+		principal, scope, ok := a.authorizeDesktop(w, r, id, agent, "")
 		if !ok {
 			return
 		}
@@ -722,7 +779,7 @@ func (a *API) updateDesktop(agent bool) http.HandlerFunc {
 				fail(w, 403, "data_consent_mismatch")
 				return
 			}
-			tag, err := a.db.Exec(r.Context(), `UPDATE connection_grants SET approved_at=COALESCE(approved_at,clock_timestamp()) WHERE id::text=$1 AND device_id=$2 AND kind='desktop' AND revoked_at IS NULL AND expires_at>clock_timestamp()`, id, principal)
+			tag, err := a.db.Exec(r.Context(), `UPDATE connection_grants SET approved_at=COALESCE(approved_at,clock_timestamp()) WHERE id=$1::uuid AND device_id=$2 AND kind='desktop' AND revoked_at IS NULL AND expires_at>clock_timestamp()`, id, principal)
 			if err != nil {
 				internal(w, err)
 				return
@@ -737,6 +794,9 @@ func (a *API) updateDesktop(agent bool) http.HandlerFunc {
 			fail(w, code, "desktop_signal_unavailable")
 			return
 		}
+		if !agent && !snap.DirectOnly {
+			snap.RelayPressure = a.relayPressure.Load()
+		}
 		respond(w, 200, snap)
 	}
 }
@@ -748,13 +808,17 @@ func (a *API) endDesktop(agent bool) http.HandlerFunc {
 			return
 		}
 		id := chi.URLParam(r, "id")
+		if !uuidText.MatchString(id) {
+			fail(w, 404, "not_found")
+			return
+		}
 		column, before, after := "auth_session_id", "closed", "closed"
 		if agent {
 			column, before, after = "device_id", "denied", "host_stopped"
 		}
 		tag, err := a.db.Exec(r.Context(), `UPDATE connection_grants SET revoked_at=COALESCE(revoked_at,clock_timestamp()),
 		end_reason=COALESCE(end_reason,CASE WHEN approved_at IS NULL THEN $3 ELSE $4 END)
-		WHERE id::text=$1 AND `+column+`=$2 AND kind='desktop'`, id, principal, before, after)
+		WHERE id=$1::uuid AND `+column+`=$2 AND kind='desktop'`, id, principal, before, after)
 		if err != nil {
 			internal(w, err)
 			return

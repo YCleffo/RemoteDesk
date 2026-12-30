@@ -114,6 +114,8 @@ impl VideoOptions {
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     #[serde(default)]
+    pub poll_after_ms: u16,
+    #[serde(default)]
     pub restart_capable: bool,
     #[serde(default)]
     pub ice_generation: u8,
@@ -760,6 +762,7 @@ mod tests {
 
     fn request() -> Snapshot {
         Snapshot {
+            poll_after_ms: 0,
             restart_capable: false,
             ice_generation: 0,
             id: "00000000-0000-0000-0000-000000000001".into(),

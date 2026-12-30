@@ -21,7 +21,7 @@ type Status struct {
 const MaxRequests = 128
 const requestDeadline = 12 * time.Second
 
-func guard(limit int) func(http.Handler) http.Handler {
+func (m *traffic) guard(limit int) func(http.Handler) http.Handler {
 	slots := make(chan struct{}, limit)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -35,10 +35,13 @@ func guard(limit int) func(http.Handler) http.Handler {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "host_denied"})
 				return
 			}
+			m.requests.Add(1)
 			select {
 			case slots <- struct{}{}:
-				defer func() { <-slots }()
+				m.busy.Add(1)
+				defer func() { m.busy.Add(-1); <-slots }()
 			default:
+				m.rejected.Add(1)
 				w.Header().Set("Retry-After", "1")
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "busy"})
 				return
@@ -57,7 +60,9 @@ func guard(limit int) func(http.Handler) http.Handler {
 }
 func New(ident *identity.API, ready func(context.Context) error) http.Handler {
 	r := chi.NewRouter()
-	r.Use(guard(MaxRequests))
+	var m traffic
+	r.Use(m.guard(MaxRequests))
+	r.Get("/metrics", m.metrics(ident))
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
 	isReady := func(r *http.Request) bool {
 		if ready == nil {

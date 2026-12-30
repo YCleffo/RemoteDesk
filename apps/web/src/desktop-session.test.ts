@@ -35,7 +35,7 @@ class FakePeer {
 const sessionId = '00000000-0000-4000-8000-000000000001'
 const endpoint = '/api/v1/desktop/' + sessionId
 
-function run(scope: Scope = 'view', restartCapable = false, lostCreation = false, iceServers: RTCIceServer[] = []) {
+function run(scope: Scope = 'view', restartCapable = false, lostCreation = false, iceServers: RTCIceServer[] = [], pollAfterMs?: number, leaseMs = 6000) {
   let revoked = false
   let offline = false
   let replyScope = scope
@@ -62,7 +62,7 @@ function run(scope: Scope = 'view', restartCapable = false, lostCreation = false
         if (loseReply) { loseReply = false; throw new TypeError('connection lost') }
       }
       return Response.json({ id: sessionId, scope: replyScope, phase: recovery ? 'recovering' : 'active',
-        restartCapable, iceGeneration: generation, answer: !generation ? 'test-answer' : recovery && !iceServers.length ? undefined : 'a=ice-ufrag:answer2', leaseMs: 6000 })
+        restartCapable, iceGeneration: generation, answer: !generation ? 'test-answer' : recovery && !iceServers.length ? undefined : 'a=ice-ufrag:answer2', leaseMs, pollAfterMs })
     }
     throw new Error('Unexpected test request: ' + url)
   })
@@ -92,6 +92,18 @@ beforeEach(() => {
   })
 })
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers() })
+
+it.each([[1100, 6000, 1100], [60000, 6000, 1200], [1100, 3000, 750], [1, 6000, 750]])(
+  'bounds an active poll hint of %d ms for a lease of %d ms', async (hint, lease, expected) => {
+    const session = run('view', false, false, [], hint, lease)
+    await vi.advanceTimersByTimeAsync(expected - 1)
+    expect(session.polls()).toBe(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(session.polls()).toBe(2)
+    session.close()
+    await session.outcome
+  },
+)
 
 it('recovers a lost create response once with identical UUID, offer and permissions', async () => {
   const session = run('control', false, true)

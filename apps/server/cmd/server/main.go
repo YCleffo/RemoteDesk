@@ -84,6 +84,10 @@ func main() {
 	}
 	ident := identity.New(db, cfg.SecureCookies, cfg.Origins, !cfg.Production)
 	ident.ConfigureDesktopICE(ice)
+	if err := ident.MonitorRelay(ctx, os.Getenv("REMOTEDESK_RELAY_INTERFACE"), os.Getenv("REMOTEDESK_RELAY_MBPS")); err != nil {
+		slog.Error("cannot initialize relay monitor")
+		os.Exit(1)
+	}
 	srv := &http.Server{
 		Addr: addr, Handler: api.New(ident, db.Ping),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,

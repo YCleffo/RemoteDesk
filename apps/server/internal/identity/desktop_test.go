@@ -354,7 +354,10 @@ func TestSessionRouteAndBoundedVideoSettings(t *testing.T) {
 	if !ok || !direct || expiry != g.Expires {
 		t.Fatal("direct-only policy lost")
 	}
-	cfg := DesktopICE{stun: []string{"stun:stun.test"}, turn: []string{"turn:turn.test"}, secret: strings.Repeat("x", 32)}
+	cfg, err := ParseDesktopICE("stun:stun.test:3478", "turn:turn.test:3478", strings.Repeat("x", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, agent := range []bool{true, false} {
 		servers := cfg.forSession(direct).servers(g.ID, agent, expiry)
 		if len(servers) != 1 || len(servers[0].URLs) != 1 || servers[0].URLs[0] != cfg.stun[0] || servers[0].Credential != "" || len(cfg.forSession(false).servers(g.ID, agent, expiry)) != 2 {

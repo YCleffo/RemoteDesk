@@ -10,7 +10,7 @@ cleanup() {
     if [[ -n ${pid:-} ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" || true; fi
     if [[ -f $tmp/db/postmaster.pid ]]; then pg_ctl -D "$tmp/db" -m fast -w stop; fi
     # The runner disposes of the private cluster under RUNNER_TEMP at job end.
-    rm -f -- "$tmp"/{identity,privkey.pem,pgpass,login,headers,turnserver.conf,app/db-password,app/turn-secret,owner/db-password}
+    rm -f -- "$tmp"/{identity,privkey.pem,pgpass,login,headers,turnserver.conf,scaled.conf,app/db-password,app/turn-secret,owner/db-password}
 }
 trap cleanup EXIT
 archives=(target/packages/RemoteDesk-linux-amd64-"$GITHUB_SHA"-*.tar.gz)
@@ -48,6 +48,14 @@ openssl rand -hex 32 > app/turn-secret
 python3 "$ops/render-turn.py" relay.example.org 1.1.1.1 app/turn-secret turnserver.conf
 grep -qx use-auth-secret turnserver.conf
 grep -qx total-quota=128 turnserver.conf
+grep -qx max-port=49359 turnserver.conf
+grep -qx bps-capacity=64000000 turnserver.conf
+if python3 "$ops/render-turn.py" relay.example.org 1.1.1.1 app/turn-secret scaled.conf --allocations 201 2>/dev/null; then exit 1; fi
+python3 "$ops/render-turn.py" relay.example.org 1.1.1.1 app/turn-secret scaled.conf --allocations 512 --relay-max-port 49799 --capacity-mbps 800
+grep -qx total-quota=512 scaled.conf
+grep -qx max-port=49799 scaled.conf
+grep -qx bps-capacity=100000000 scaled.conf
+rm -f scaled.conf
 export PGHOST=127.0.0.1 PGUSER=remotedesk_owner PGSSLMODE=verify-full PGSSLROOTCERT="$tmp/fullchain.pem"
 export REMOTEDESK_MODE=production REMOTEDESK_HTTPS_ORIGIN=https://desk.example.org
 export REMOTEDESK_TURN_URLS=turn:relay.example.org:3478?transport=udp
@@ -182,3 +190,5 @@ bash "$ops/restore.sh" backups/*.age
 if bash "$ops/restore.sh" backups/*.age; then exit 1; fi
 psql -X -q -f "$ops/privileges.sql"
 echo "Production TLS, restricted login, export and isolated restore passed"
+# Only after the backup/restore assertions, on the runner's original disposable DB.
+PGDATABASE=remotedesk timeout 100 node "$GITHUB_WORKSPACE/tests/capacity.mjs"

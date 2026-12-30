@@ -7,7 +7,9 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -21,18 +23,23 @@ import (
 const cookieName = "remotedesk_session"
 
 type API struct {
-	signalWaitSlots chan struct{}
-	signals         signalStore
-	browserProofs   browserProofStore
-	desktopICE      DesktopICE
-	db              *pgxpool.Pool
-	registration    bool
-	secure          bool
-	origins         map[string]bool
-	authLimit       *rate.Limiter
-	claimLimit      *rate.Limiter
-	passwordSlots   chan struct{}
-	dummyHash       []byte
+	relayMeasured    atomic.Bool
+	loginRejected    atomic.Uint64
+	relayPressure    atomic.Uint32
+	relayUtilization atomic.Uint32
+	signalWaitSlots  chan struct{}
+	signals          signalStore
+	browserProofs    browserProofStore
+	desktopICE       DesktopICE
+	db               *pgxpool.Pool
+	registration     bool
+	secure           bool
+	origins          map[string]bool
+	authLimit        *rate.Limiter
+	loginLimits      loginLimits
+	claimLimit       *rate.Limiter
+	passwordSlots    chan struct{}
+	dummyHash        []byte
 }
 type principal struct {
 	ID      string
@@ -51,7 +58,13 @@ func New(db *pgxpool.Pool, secure bool, origins []string, registration bool) *AP
 	if err != nil {
 		panic(err)
 	}
-	return &API{registration: registration, signalWaitSlots: make(chan struct{}, 64), db: db, secure: secure, origins: allowed, authLimit: rate.NewLimiter(rate.Limit(2), 8), claimLimit: rate.NewLimiter(rate.Limit(5), 10), passwordSlots: make(chan struct{}, 2), dummyHash: dummy}
+	slots := min(8, max(1, runtime.GOMAXPROCS(0)/2))
+	return &API{
+		registration: registration, signalWaitSlots: make(chan struct{}, 64), db: db, secure: secure, origins: allowed,
+		authLimit:     rate.NewLimiter(rate.Limit(slots*2), max(8, slots*2)),
+		claimLimit:    rate.NewLimiter(rate.Limit(slots*5), max(10, slots*5)),
+		passwordSlots: make(chan struct{}, slots), dummyHash: dummy,
+	}
 }
 
 func (a *API) RegistrationEnabled() bool { return a.registration }
@@ -191,8 +204,9 @@ type credentials struct {
 	Password string `json:"password"`
 }
 
-func (a *API) passwordSlot(w http.ResponseWriter) bool {
-	if !a.authLimit.Allow() {
+func (a *API) passwordSlot(w http.ResponseWriter, email string) bool {
+	if !a.loginLimits.allow(email, time.Now(), a.authLimit) {
+		a.loginRejected.Add(1)
 		fail(w, 429, "rate_limited")
 		return false
 	}
@@ -200,6 +214,7 @@ func (a *API) passwordSlot(w http.ResponseWriter) bool {
 	case a.passwordSlots <- struct{}{}:
 		return true
 	default:
+		a.loginRejected.Add(1)
 		fail(w, 429, "rate_limited")
 		return false
 	}
@@ -214,7 +229,7 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "invalid_credentials")
 		return
 	}
-	if !a.passwordSlot(w) {
+	if !a.passwordSlot(w, email) {
 		return
 	}
 	defer func() { <-a.passwordSlots }()
@@ -252,7 +267,7 @@ func (a *API) login(w http.ResponseWriter, r *http.Request) {
 		fail(w, 401, "invalid_credentials")
 		return
 	}
-	if !a.passwordSlot(w) {
+	if !a.passwordSlot(w, email) {
 		return
 	}
 	defer func() { <-a.passwordSlots }()

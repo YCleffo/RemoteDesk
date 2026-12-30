@@ -107,13 +107,17 @@ func TestAdmissionLimit(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	done := make(chan struct{})
-	h := guard(1)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { close(entered); <-release; w.WriteHeader(204) }))
+	var stats traffic
+	h := stats.guard(1)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { close(entered); <-release; w.WriteHeader(204) }))
 	go func() { defer close(done); h.ServeHTTP(httptest.NewRecorder(), request("GET", "/")) }()
 	<-entered
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, request("GET", "/"))
 	close(release)
 	<-done
+	if stats.busy.Load() != 0 || stats.rejected.Load() != 1 || stats.requests.Load() != 2 {
+		t.Fatal("incorrect admission counters")
+	}
 	if w.Code != 503 || w.Header().Get("Retry-After") != "1" {
 		t.Fatal(w.Code)
 	}

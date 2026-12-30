@@ -79,7 +79,7 @@ function switchMonitor(value: string) {
 watch(monitorCount, () => { if (!session) multi.value = false })
 const opusAvailable = opusCodecs().length > 0
 const playback = usePlayback(dataActive, muted => session?.setMuted(muted))
-const effective = ref<VideoQuality>('balanced')
+const effective = ref<VideoQuality>('detail')
 watch([() => prefs.profile, () => prefs.fps, () => prefs.bitrate, () => prefs.software, () => prefs.buffer],
   () => session?.setVideo(prefs))
 watch([() => props.selected, mediaSupported], () => {

@@ -5,8 +5,10 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"fmt"
+	"hash/maphash"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,8 +17,10 @@ import (
 )
 
 type DesktopICE struct {
-	stun, turn []string
-	secret     string
+	stun   []string
+	turn   [][]string
+	seed   maphash.Seed
+	secret string
 }
 type iceServer struct {
 	URLs       []string `json:"urls"`
@@ -24,43 +28,62 @@ type iceServer struct {
 	Credential string   `json:"credential,omitempty"`
 }
 
+func iceURLs(raw string, relay bool) ([]string, error) {
+	if raw == "" || len(raw) > 1024 {
+		return nil, fmt.Errorf("invalid desktop ICE URL list")
+	}
+	urls := strings.Split(raw, ",")
+	if len(urls) > 4 {
+		return nil, fmt.Errorf("too many desktop ICE URLs")
+	}
+	for _, address := range urls {
+		scheme, authority, _ := strings.Cut(address, ":")
+		hostPort, query, hasQuery := strings.Cut(authority, "?")
+		host, port, err := net.SplitHostPort(hostPort)
+		p, portErr := strconv.ParseUint(port, 10, 16)
+		if err != nil || portErr != nil || p == 0 || host == "" || strings.ContainsAny(host, "@/\\#% ;\r\n\t") ||
+			(!relay && (scheme != "stun" || hasQuery)) ||
+			(relay && scheme != "turn" && scheme != "turns") ||
+			(relay && hasQuery && query != "transport=tcp" && (scheme != "turn" || query != "transport=udp")) {
+			return nil, fmt.Errorf("invalid desktop ICE URL")
+		}
+	}
+	return urls, nil
+}
+
 func ParseDesktopICE(stun, turn, secret string) (DesktopICE, error) {
 	var cfg DesktopICE
-	for _, group := range []struct {
-		raw   string
-		relay bool
-		out   *[]string
-	}{{stun, false, &cfg.stun}, {turn, true, &cfg.turn}} {
-		if group.raw == "" {
-			continue
+	if stun != "" {
+		urls, err := iceURLs(stun, false)
+		if err != nil {
+			return DesktopICE{}, err
 		}
-		if len(group.raw) > 1024 {
-			return DesktopICE{}, fmt.Errorf("desktop ICE URL list too long")
-		}
-		*group.out = strings.Split(group.raw, ",")
-		if len(*group.out) > 4 {
-			return DesktopICE{}, fmt.Errorf("too many desktop ICE URLs")
-		}
-		for _, address := range *group.out {
-			scheme, authority, _ := strings.Cut(address, ":")
-			hostPort, query, hasQuery := strings.Cut(authority, "?")
-			host, port, err := net.SplitHostPort(hostPort)
-			p, portErr := strconv.ParseUint(port, 10, 16)
-			if err != nil || portErr != nil || p == 0 || host == "" || strings.ContainsAny(host, "@/\\#% \r\n\t") ||
-				(!group.relay && (scheme != "stun" || hasQuery)) ||
-				(group.relay && scheme != "turn" && scheme != "turns") ||
-				(group.relay && hasQuery && query != "transport=tcp" && (scheme != "turn" || query != "transport=udp")) {
-				return DesktopICE{}, fmt.Errorf("invalid desktop ICE URL")
-			}
-		}
+		cfg.stun = urls
 	}
-	if len(cfg.turn) > 0 && (len(secret) < 32 || len(secret) > 256) {
+	if turn == "" {
+		if secret != "" {
+			return DesktopICE{}, fmt.Errorf("desktop TURN secret requires TURN URLs")
+		}
+		return cfg, nil
+	}
+	if len(secret) < 32 || len(secret) > 256 {
 		return DesktopICE{}, fmt.Errorf("invalid desktop TURN secret length")
 	}
-	if len(cfg.turn) == 0 && secret != "" {
-		return DesktopICE{}, fmt.Errorf("desktop TURN secret requires TURN URLs")
+	if len(turn) > 16400 || strings.Count(turn, ";") >= 16 {
+		return DesktopICE{}, fmt.Errorf("too many relay groups")
+	}
+	for _, raw := range strings.Split(turn, ";") {
+		urls, err := iceURLs(raw, true)
+		if err != nil {
+			return DesktopICE{}, err
+		}
+		cfg.turn = append(cfg.turn, urls)
+	}
+	if len(cfg.turn) > 1 && !cfg.SupportsAgentRelay() {
+		return DesktopICE{}, fmt.Errorf("every relay group needs TURN over UDP")
 	}
 	cfg.secret = secret
+	cfg.seed = maphash.MakeSeed()
 	return cfg, nil
 }
 
@@ -68,12 +91,12 @@ func agentRelay(endpoint string) bool {
 	return strings.HasPrefix(endpoint, "turn:") && !strings.HasSuffix(endpoint, "?transport=tcp")
 }
 func (c DesktopICE) SupportsAgentRelay() bool {
-	for _, endpoint := range c.turn {
-		if agentRelay(endpoint) {
-			return true
+	for _, urls := range c.turn {
+		if !slices.ContainsFunc(urls, agentRelay) {
+			return false
 		}
 	}
-	return false
+	return len(c.turn) > 0
 }
 
 func (a *API) ConfigureDesktopICE(ice DesktopICE) { a.desktopICE = ice }
@@ -91,11 +114,16 @@ func (c DesktopICE) servers(id string, agent bool, expires time.Time) []iceServe
 	if len(c.stun) > 0 {
 		servers = append(servers, iceServer{URLs: c.stun})
 	}
-	urls := c.turn
+	if len(c.turn) == 0 {
+		return servers
+	}
+	// Both peers select the same group for the lifetime of this grant. A
+	// process-local seed is sufficient because grants cannot survive restart.
+	group := c.turn[maphash.String(c.seed, id)%uint64(len(c.turn))]
+	urls := group
 	if agent {
-		// The pinned Windows ICE implementation gathers TURN allocations over IPv4 UDP only.
-		urls = make([]string, 0, len(c.turn))
-		for _, endpoint := range c.turn {
+		urls = make([]string, 0, len(group))
+		for _, endpoint := range group {
 			if agentRelay(endpoint) {
 				urls = append(urls, endpoint)
 			}
@@ -117,12 +145,8 @@ func (c DesktopICE) servers(id string, agent bool, expires time.Time) []iceServe
 
 func (a *API) desktopICEServers(agent bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		principal, ok := a.desktopPrincipal(w, r, agent)
-		if !ok {
-			return
-		}
 		id := chi.URLParam(r, "id")
-		if _, ok := a.authorizeDesktop(w, r, id, principal, agent); !ok {
+		if _, _, ok := a.authorizeDesktop(w, r, id, agent, ""); !ok {
 			return
 		}
 		expires, directOnly, exists := a.signals.desktopICEPolicy(id)

@@ -12,7 +12,9 @@ import (
 	"github.com/pion/sdp/v3"
 )
 
-const maxSignals = 128
+const maxSignals = 128 // Diagnostic exchanges, including cancellation tombstones.
+const maxDesktops = 1200
+const maxHosts = 4096
 const maxSDP = 7000
 
 // Diagnostic-only exchange: a single data-channel offer and explicitly approved answer.
@@ -26,53 +28,80 @@ type exchange struct {
 	desktop *desktopExchange
 }
 type signalStore struct {
-	mu       sync.Mutex
-	items    map[string]exchange
-	presence map[string]hostPresence
+	mu                sync.Mutex
+	items             map[string]exchange
+	presence          map[string]hostPresence
+	byDevice          map[string]string
+	byLogin           map[string]map[string]struct{}
+	nextPresenceSweep time.Time
 }
 
-func (s *signalStore) purge() {
-	for id, item := range s.items {
-		if !item.Expires.After(time.Now()) || (item.desktop != nil && item.desktop.expired(time.Now())) {
-			if item.timer != nil {
-				item.timer.Stop()
-			}
-			delete(s.items, id)
-		}
+// Caller holds mu. Check the requested item even if its timer has not run yet.
+func (s *signalStore) expire(id string) {
+	item, ok := s.items[id]
+	if !ok {
+		return
 	}
+	now := time.Now()
+	if item.Expires.After(now) && (item.desktop == nil || !item.desktop.expired(now)) {
+		return
+	}
+	if item.desktop != nil {
+		s.deleteDesktop(id)
+		return
+	}
+	item.timer.Stop()
+	delete(s.items, id)
+}
+
+// Capacity checks may reclaim delayed timers, but renewals never scan other sessions.
+func (s *signalStore) full(desktop bool) bool {
+	atLimit := func() bool {
+		if desktop {
+			return len(s.byDevice) >= maxDesktops
+		}
+		return len(s.items)-len(s.byDevice) >= maxSignals
+	}
+	if !atLimit() {
+		return false
+	}
+	for id := range s.items {
+		s.expire(id)
+	}
+	return atLimit()
 }
 func (s *signalStore) create(id, offer string, expires time.Time) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.purge()
+	s.expire(id)
 	if !expires.After(time.Now()) {
 		return http.StatusNotFound
 	}
 	if _, exists := s.items[id]; exists {
 		return http.StatusConflict
 	}
-	if len(s.items) >= maxSignals {
+	if s.full(false) {
 		return http.StatusTooManyRequests
 	}
 	if s.items == nil {
 		s.items = make(map[string]exchange)
 	}
 	item := exchange{Offer: offer, Expires: expires}
-	item.timer = time.AfterFunc(time.Until(expires), func() { s.mu.Lock(); defer s.mu.Unlock(); s.purge() })
+	item.timer = time.AfterFunc(time.Until(expires), func() { s.mu.Lock(); defer s.mu.Unlock(); s.expire(id) })
 	s.items[id] = item
 	return http.StatusCreated
 }
 func (s *signalStore) get(id string) (exchange, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.purge()
+	s.expire(id)
 	v, ok := s.items[id]
 	return v, ok && !v.Closed
 }
 func (s *signalStore) answer(id, answer string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.purge()
+	s.expire(id)
 	v, ok := s.items[id]
 	if !ok || v.Closed || v.desktop != nil {
 		return http.StatusNotFound
@@ -88,7 +117,7 @@ func (s *signalStore) answer(id, answer string) int {
 func (s *signalStore) closed(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.purge()
+	s.expire(id)
 	v, ok := s.items[id]
 	return ok && v.Closed
 }
@@ -98,8 +127,11 @@ func (s *signalStore) closed(id string) bool {
 func (s *signalStore) close(id string, expires time.Time) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.purge()
+	s.expire(id)
 	if item, ok := s.items[id]; ok {
+		if item.desktop != nil {
+			return http.StatusNotFound
+		}
 		item.Offer = ""
 		item.Answer = ""
 		item.Closed = true
@@ -109,14 +141,14 @@ func (s *signalStore) close(id string, expires time.Time) int {
 	if !expires.After(time.Now()) {
 		return http.StatusNotFound
 	}
-	if len(s.items) >= maxSignals {
+	if s.full(false) {
 		return http.StatusTooManyRequests
 	}
 	if s.items == nil {
 		s.items = make(map[string]exchange)
 	}
 	item := exchange{Closed: true, Expires: expires}
-	item.timer = time.AfterFunc(time.Until(expires), func() { s.mu.Lock(); defer s.mu.Unlock(); s.purge() })
+	item.timer = time.AfterFunc(time.Until(expires), func() { s.mu.Lock(); defer s.mu.Unlock(); s.expire(id) })
 	s.items[id] = item
 	return http.StatusNoContent
 }

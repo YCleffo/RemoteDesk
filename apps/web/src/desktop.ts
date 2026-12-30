@@ -17,6 +17,7 @@ type Snapshot = {
   id: string; scope: Scope; directOnly?: boolean; data?: DataRights; audio?: boolean; monitors?: number
   monitor?: number; encoder?: DesktopStats['encoder']; audioUnavailable?: boolean
   phase: Phase; answer?: string; candidates?: SignalCandidate[]; leaseMs?: number
+  relayPressure?: number; pollAfterMs?: number
   restartCapable?: boolean; iceGeneration?: number
 }
 type Hooks = {
@@ -48,18 +49,22 @@ export function startDesktop(deviceId: string, scope: Scope, route: Route, hooks
   const directOnly = route === 'direct'
   let prefs: VideoPreferences = { ...(media.video ?? defaults) }
   let receiver: RTCRtpReceiver | undefined
+  let appliedBufferMs = 0
   function applyBuffer() {
     if (!receiver || !('jitterBufferTarget' in receiver)) return
     try {
       receiver.jitterBufferTarget = prefs.buffer === 'auto' ? null : Number(prefs.buffer)
+      appliedBufferMs = receiver.jitterBufferTarget ?? 0
       hooks.bufferRejected?.(false)
     } catch {
       try { receiver.jitterBufferTarget = null } catch { /* browser keeps its previous target */ }
+      appliedBufferMs = 0
       hooks.bufferRejected?.(true)
     }
   }
   let muted = false
-  const policy = videoPolicy()
+  let policy = videoPolicy()
+  let relayPressure = 0
   const quality = () => prefs.profile === 'auto' ? policy.current() : prefs.profile
   const stop = new AbortController()
   const signal = stop.signal
@@ -106,7 +111,7 @@ export function startDesktop(deviceId: string, scope: Scope, route: Route, hooks
     peer = pc
     const stats = desktopStatsSampler(() => pc.getStats(), sample => {
       if (supported) {
-        policy.observe(sample, performance.now())
+        if (prefs.profile === 'auto') policy.observe(sample, performance.now(), relayPressure, appliedBufferMs)
         hooks.quality?.(quality())
       }
       hooks.stats(sample ? { ...sample, encoder, iceRestarts: generation } : null)
@@ -282,6 +287,7 @@ export function startDesktop(deviceId: string, scope: Scope, route: Route, hooks
       signal.throwIfAborted()
       if ((reply.iceGeneration ?? 0) !== generation || (generation && !reply.restartCapable) ||
           (established && reply.phase === 'awaiting-approval')) throw new Error('invalid_session')
+      relayPressure = reply.relayPressure === 1 || reply.relayPressure === 2 ? reply.relayPressure : 0
       restartCapable = reply.restartCapable === true
       if (restartOffer && relayAvailable && pc.getConfiguration().iceTransportPolicy !== 'relay') {
         tryRelayAt = performance.now() + 4500
@@ -337,7 +343,9 @@ export function startDesktop(deviceId: string, scope: Scope, route: Route, hooks
           hooks.published?.(monitor)
         }
       }
-      await abortableDelay(local.length ? 30 : next === 'active' ? 750 : 300, signal)
+      const steady = Number.isInteger(reply.pollAfterMs) && ttl >= 4000 && switchingAt === undefined
+        ? Math.max(750, Math.min(1200, reply.pollAfterMs!)) : 750
+      await abortableDelay(local.length ? 30 : next === 'active' ? steady : 300, signal)
     }
   })().finally(() => {
     close()
@@ -366,6 +374,7 @@ export function startDesktop(deviceId: string, scope: Scope, route: Route, hooks
     setVideo(value: VideoPreferences) {
       if (signal.aborted) return
       const changed = value.buffer !== prefs.buffer
+      if (prefs.profile !== 'auto' && value.profile === 'auto') policy = videoPolicy()
       prefs = { ...value }
       if (changed) applyBuffer()
       if (supported) hooks.quality?.(quality())

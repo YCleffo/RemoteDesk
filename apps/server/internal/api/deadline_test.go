@@ -11,7 +11,7 @@ import (
 )
 
 func TestRequestContextBounded(t *testing.T) {
-	h := guard(1)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := new(traffic).guard(1)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		deadline, ok := r.Context().Deadline()
 		if !ok || time.Until(deadline) > requestDeadline || time.Until(deadline) <= 0 {
 			t.Error("missing bounded handler deadline")
@@ -29,7 +29,7 @@ func TestRequestRespectsEarlierDeadline(t *testing.T) {
 	parent, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	expected, _ := parent.Deadline()
-	h := guard(1)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := new(traffic).guard(1)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		actual, ok := r.Context().Deadline()
 		if !ok || actual.After(expected) {
 			t.Error("parent deadline extended")
@@ -40,7 +40,7 @@ func TestRequestRespectsEarlierDeadline(t *testing.T) {
 }
 
 func TestChunkedBodyBoundary(t *testing.T) {
-	h := guard(1)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := new(traffic).guard(1)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, err := io.ReadAll(r.Body)
 		if err != nil {
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
@@ -68,7 +68,7 @@ func TestAdmissionRecoveryAfterCancellation(t *testing.T) {
 	done := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	h := guard(1)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := new(traffic).guard(1)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/blocked" {
 			close(entered)
 			<-r.Context().Done()

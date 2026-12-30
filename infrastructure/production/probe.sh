@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 # Manual checks fail on the first error. Confirm a scheduled failure before
-# systemd triggers OnFailure. Each invocation can make seven 6s requests.
+# systemd triggers OnFailure. Each invocation can make eight 6s requests.
 if [[ $# == 1 && $1 == --scheduled ]]; then
     if bash "$0"; then exit 0; fi
     sleep 5
@@ -33,4 +33,5 @@ for path in auth/me devices grants agent/me; do
     [[ $(get "/api/v1/$path") == 401 ]]
 done
 [[ $(get /readyz) == 404 ]]
+[[ $(get /metrics) == 404 ]]
 echo "RemoteDesk HTTPS, registration policy and anonymous checks passed"

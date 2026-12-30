@@ -219,7 +219,7 @@ export async function openExchange({dir,until,cdp,evaluate,menu,escape,singleMen
     await click('[data-audio]')
     assert.equal(await evaluate("document.querySelector('.remote-screen audio').muted"),true)
     await profile('auto')
-    await until(()=>muted===true && !quality)
+    await until(()=>muted===true && quality==='detail')
     assert.deepEqual(options,[undefined,undefined,undefined])
     await resolution(1280,720)
     if(await evaluate("'jitterBufferTarget' in RTCRtpReceiver.prototype")) assert.equal(await buffer(),60)

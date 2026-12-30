@@ -5,7 +5,7 @@ realm=RELAY_HOST
 listening-port=3478
 tls-listening-port=5349
 min-port=49160
-max-port=49359
+max-port=RELAY_MAX_PORT
 cert=/etc/remotedesk/tls/fullchain.pem
 pkey=/etc/remotedesk/tls/privkey.pem
 use-auth-secret
@@ -13,9 +13,9 @@ static-auth-secret=TURN_SECRET
 fingerprint
 stale-nonce=600
 user-quota=4
-total-quota=128
+total-quota=ALLOCATION_QUOTA
 max-bps=2000000
-bps-capacity=64000000
+bps-capacity=CAPACITY_BYTES_PER_SECOND
 max-allocate-lifetime=600
 no-cli
 no-tcp-relay

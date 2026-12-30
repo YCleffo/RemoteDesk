@@ -706,6 +706,7 @@ async fn transport(
             payload["audioUnavailable"] = json!(true);
         }
         let reply = api.update(path.into(), payload).await;
+        let mut delay_ms = 350;
         match reply {
             Ok(reply) if reply_matches(req, &reply) && !gate.stopped() => {
                 batch.clear();
@@ -748,11 +749,30 @@ async fn transport(
                 // Resume a suspended stream only with the renewed display,
                 // encoder settings and playback mute policy installed.
                 gate.authorized.store(true, Ordering::Release);
+                if reply.phase == "active"
+                    && gate.open()
+                    && ice_rx.is_empty()
+                    && reply.lease_ms.is_some_and(|ms| ms >= 4000)
+                {
+                    delay_ms = u64::from(reply.poll_after_ms.clamp(350, 1200));
+                }
             }
             Err(ApiFailure::Temporary) => gate.suspend(),
             _ => break Err("desktop authorization ended"),
         }
-        sleep(Duration::from_millis(350)).await;
+        // Keep local cancellation and a new ICE disconnect responsive.
+        let until = Instant::now() + Duration::from_millis(delay_ms);
+        while !gate.stopped() && Instant::now() < until {
+            sleep(
+                until
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(100)),
+            )
+            .await;
+            if delay_ms > 350 && (!gate.open() || !ice_rx.is_empty()) {
+                break;
+            }
+        }
     };
     gate.stop();
     drop(audio);
