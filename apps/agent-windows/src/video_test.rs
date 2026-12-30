@@ -195,7 +195,7 @@ fn fixture(exchange: bool) {
             .unwrap();
         let gate = Arc::new(Gate::new(Arc::new(AtomicBool::new(false))));
         let (tx, mut input) = mpsc::channel(64);
-        let data = exchange.then(|| super::exchange::Access::fixture(dir.clone()));
+        let data = exchange.then(|| super::exchange::Access::fixture(&dir));
         register_channels(&peer, Scope::Control, data, gate.clone(), tx);
         let track = Arc::new(TrackLocalStaticSample::new(
             codec,

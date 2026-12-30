@@ -86,9 +86,9 @@ pub struct Access {
 }
 impl Access {
     #[cfg(test)]
-    pub fn fixture(root: PathBuf) -> Self {
+    pub fn fixture(root: &std::path::Path) -> Self {
         Self {
-            root,
+            root: tests::fixture_profile(root),
             rights: DataRights {
                 list: true,
                 read: true,

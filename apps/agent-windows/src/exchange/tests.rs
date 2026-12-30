@@ -1,5 +1,19 @@
 use super::storage::{Folder, ROOT, Staging, io_code, revision, validate};
-use std::{fs, io::Write, path::PathBuf};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+// Windows runners can expose TEMP with an 8.3 alias (RUNNER~1). Give the
+// fixture the same long drive path as USERPROFILE. No shared child is resolved.
+pub(super) fn fixture_profile(dir: &Path) -> PathBuf {
+    let resolved = dir.canonicalize().unwrap();
+    let path = resolved.to_str().unwrap();
+    let drive_path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    assert_eq!(drive_path.as_bytes().get(1), Some(&b':'));
+    PathBuf::from(drive_path)
+}
 
 pub struct Sandbox(pub PathBuf);
 impl Sandbox {
@@ -11,7 +25,7 @@ impl Sandbox {
             u128::from_le_bytes(token)
         ));
         fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(fixture_profile(&path))
     }
     fn folder(&self) -> Folder {
         Folder::open(&self.0, &[], true, false, || true).unwrap()
