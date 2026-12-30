@@ -46,6 +46,8 @@ it('preserves credentials only for the chosen relay and fails if it is unavailab
     })
   }
   expect(() => iceConfiguration([], 'relay')).toThrow('turn_not_configured')
+  expect(() => iceConfiguration([{ urls: tcp }], 'relay')).toThrow('turn_not_configured')
+  expect(iceConfiguration([{ urls: tcp }, {urls: 'stun:test'}], 'auto').iceServers).toEqual([{urls: ['stun:test']}])
   expect(() => iceConfiguration([{ urls: tcp }], 'udp')).toThrow('turn_protocol_unavailable')
   expect(() => iceConfiguration([{ urls: tls }], 'tcp')).toThrow('turn_protocol_unavailable')
   expect(servers[1]).toEqual(relay)

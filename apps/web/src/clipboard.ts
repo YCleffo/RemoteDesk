@@ -1,6 +1,6 @@
 import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex } from '@noble/hashes/utils.js'
-import { chunkSize, validComponent, type ClipFormat, type ClipRequest, type DataPeer } from './desktop-data'
+import { chunkSize, validPath, type ClipFormat, type ClipRequest, type DataPeer } from './desktop-data'
 import { MAX_CLIPBOARD_BYTES, textBytes } from './local-data'
 
 export const imageLimit = 4 * 1024 ** 2
@@ -26,6 +26,7 @@ export function clipboard(peer: DataPeer, signal: AbortSignal) {
     if (!peer.rights.clipboard) throw Error('denied')
     if (request.action === 'copyFile' || request.action === 'files') {
       if (!peer.rights.list || !peer.rights.read) throw Error('denied')
+      if (request.action === 'copyFile' && !validPath(request.path)) throw Error('invalid_name')
     }
     const reply = await peer.request({ op: 'clipboard', request }, signal, bytes)
     signal.throwIfAborted()
@@ -83,8 +84,7 @@ export function clipboard(peer: DataPeer, signal: AbortSignal) {
   async function files(): Promise<CopiedFile[]> {
     const { files } = (await call({ action: 'files' })).meta
     if (!Array.isArray(files) || !files.length || files.length > 8 || !files.every(file =>
-      Array.isArray(file?.path) && file.path.length && file.path.length <= 16 &&
-      file.path.every((name: unknown) => typeof name === 'string' && validComponent(name)) &&
+      Array.isArray(file?.path) && validPath(file.path) &&
       Number.isSafeInteger(file.size) && file.size >= 0 && typeof file.version === 'string' &&
       /^[a-f\d-]{1,128}$/i.test(file.version))) throw Error('invalid_reply')
     return files

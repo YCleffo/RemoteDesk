@@ -21,9 +21,13 @@ pub fn attach(channel: Arc<RTCDataChannel>, gate: Arc<Gate>, access: Access) {
     }));
     let input = gate.clone();
     channel.on_message(Box::new(move |msg| {
-        if msg.is_string
-            || msg.data.len() > MAX_PACKET
-            || (input.open() && tx.try_send((input.epoch(), msg.data.to_vec())).is_err())
+        let epoch = input.epoch();
+        if msg.is_string {
+            if !input.confirm_generation(&msg.data, true) {
+                input.stop();
+            }
+        } else if msg.data.len() > MAX_PACKET
+            || (input.data_ready() && tx.try_send((epoch, msg.data.to_vec())).is_err())
         {
             input.stop();
         }
@@ -50,8 +54,9 @@ pub fn attach(channel: Arc<RTCDataChannel>, gate: Arc<Gate>, access: Access) {
                 session.suspended();
                 epoch = gate.epoch();
             }
-            let authorized =
-                || !closed.load(Ordering::Acquire) && generation == gate.epoch() && gate.open();
+            let authorized = || {
+                !closed.load(Ordering::Acquire) && generation == gate.epoch() && gate.data_ready()
+            };
             if !authorized() {
                 continue;
             }

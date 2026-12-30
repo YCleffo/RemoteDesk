@@ -52,6 +52,9 @@ pub(crate) struct Gate {
     connected: AtomicBool,
     authorized: AtomicBool,
     epoch: AtomicU64,
+    ice_generation: AtomicU8,
+    input_generation: AtomicU8,
+    data_generation: AtomicU8,
     video: Mutex<VideoOptions>,
     encoder: AtomicU8,
     monitor: AtomicU8,
@@ -66,6 +69,9 @@ impl Gate {
             connected: AtomicBool::new(false),
             authorized: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
+            ice_generation: AtomicU8::new(0),
+            input_generation: AtomicU8::new(0),
+            data_generation: AtomicU8::new(0),
             video: Mutex::new(VideoOptions::default()),
             encoder: AtomicU8::new(0),
             monitor: AtomicU8::new(0),
@@ -102,6 +108,36 @@ impl Gate {
         let desired = self.monitor.load(Ordering::Acquire);
         self.shown.load(Ordering::Acquire) == desired
             && self.input_monitor.load(Ordering::Acquire) == desired
+            && self.input_generation.load(Ordering::Acquire)
+                == self.ice_generation.load(Ordering::Acquire)
+            && self.open()
+    }
+
+    // SCTP may deliver messages buffered before the path changed. Each
+    // ordered channel must independently drain through its new marker.
+    pub(crate) fn confirm_generation(&self, bytes: &[u8], data: bool) -> bool {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields, rename_all = "camelCase")]
+        struct Marker {
+            ice_generation: u8,
+        }
+        if bytes.len() <= 32
+            && let Ok(marker) = serde_json::from_slice::<Marker>(bytes)
+            && marker.ice_generation > 0
+            && marker.ice_generation == self.ice_generation.load(Ordering::Acquire)
+        {
+            let target = if data {
+                &self.data_generation
+            } else {
+                &self.input_generation
+            };
+            target.store(marker.ice_generation, Ordering::Release);
+            return true;
+        }
+        false
+    }
+    pub(crate) fn data_ready(&self) -> bool {
+        self.data_generation.load(Ordering::Acquire) == self.ice_generation.load(Ordering::Acquire)
             && self.open()
     }
 
@@ -135,7 +171,18 @@ impl Gate {
             self.epoch.fetch_add(1, Ordering::AcqRel);
         }
     }
+    pub(crate) fn begin_restart(&self, generation: u8) {
+        self.suspend();
+        self.ice_generation.store(generation, Ordering::Release);
+    }
     pub(crate) fn renew(&self, started: Instant, millis: Option<u64>) -> bool {
+        if !self.extend_deadline(started, millis) {
+            return false;
+        }
+        self.authorized.store(true, Ordering::Release);
+        true
+    }
+    fn extend_deadline(&self, started: Instant, millis: Option<u64>) -> bool {
         let Some(ttl) = millis.map(Duration::from_millis) else {
             return false;
         };
@@ -148,7 +195,6 @@ impl Gate {
             return false;
         }
         *previous = Some(started + ttl);
-        self.authorized.store(true, Ordering::Release);
         true
     }
 }
@@ -232,6 +278,16 @@ pub(crate) fn only_desktop_offer(offer: &str, scope: Scope, audio: bool) -> bool
     media.next().is_none()
 }
 
+pub(crate) fn desktop_settings() -> SettingEngine {
+    let mut settings = SettingEngine::default();
+    settings.set_ice_timeouts(
+        Some(Duration::from_secs(2)),
+        Some(Duration::from_secs(7)),
+        Some(Duration::from_millis(700)),
+    );
+    settings
+}
+
 pub fn serve(
     api: &HostApi,
     req: &Snapshot,
@@ -284,15 +340,9 @@ pub fn serve(
         if req.audio {
             desktop_audio::register(&mut engine)?;
         }
-        let mut settings = SettingEngine::default();
-        settings.set_ice_timeouts(
-            Some(Duration::from_secs(2)),
-            Some(Duration::from_secs(7)),
-            Some(Duration::from_millis(700)),
-        );
         let peer = APIBuilder::new()
             .with_media_engine(engine)
-            .with_setting_engine(settings)
+            .with_setting_engine(desktop_settings())
             .build()
             .new_peer_connection(RTCConfiguration {
                 bundle_policy: RTCBundlePolicy::MaxBundle,
@@ -388,7 +438,12 @@ pub(crate) fn register_channels(
             }));
             channel.on_message(Box::new(move |msg| {
                 let epoch = gate.epoch.load(Ordering::Acquire);
-                if msg.is_string && !gate.input_ready() {
+                if msg.is_string
+                    && gate.input_generation.load(Ordering::Acquire)
+                        != gate.ice_generation.load(Ordering::Acquire)
+                {
+                    gate.confirm_generation(&msg.data, false);
+                } else if msg.is_string && !gate.input_ready() {
                     gate.confirm_screen(&msg.data);
                 } else if msg.is_string
                     && gate.input_ready()
@@ -401,6 +456,34 @@ pub(crate) fn register_channels(
             }));
         })
     }));
+}
+
+pub(crate) async fn desktop_answer(
+    peer: &RTCPeerConnection,
+    offer: &str,
+) -> Result<String, &'static str> {
+    let negotiate = async {
+        peer.set_remote_description(
+            RTCSessionDescription::offer(offer.into()).map_err(|_| "invalid desktop offer")?,
+        )
+        .await
+        .map_err(|_| "desktop offer rejected")?;
+        let answer = peer
+            .create_answer(None)
+            .await
+            .map_err(|_| "cannot create desktop answer")?;
+        if !answer.sdp.lines().any(|line| line == "a=sendonly") {
+            return Err("H.264 desktop negotiation unavailable");
+        }
+        let sdp = answer.sdp.clone();
+        peer.set_local_description(answer)
+            .await
+            .map_err(|_| "cannot set desktop answer")?;
+        Ok(sdp)
+    };
+    timeout(Duration::from_secs(3), negotiate)
+        .await
+        .map_err(|_| "desktop negotiation timed out")?
 }
 
 #[allow(clippy::too_many_arguments)] // Lifecycle boundary combines the authenticated REST and media handles once.
@@ -466,23 +549,15 @@ async fn transport(
         }
         Box::pin(async {})
     }));
-    peer.set_remote_description(
-        RTCSessionDescription::offer(offer.into()).map_err(|_| "invalid desktop offer")?,
-    )
-    .await
-    .map_err(|_| "desktop offer rejected")?;
-    let answer = peer
-        .create_answer(None)
-        .await
-        .map_err(|_| "cannot create desktop answer")?;
-    if !answer.sdp.lines().any(|line| line == "a=sendonly") {
-        return Err("H.264 desktop negotiation unavailable");
+    let answer = desktop_answer(peer, offer).await?;
+    if gate.stopped() {
+        return Ok(());
     }
-    peer.set_local_description(answer.clone())
-        .await
-        .map_err(|_| "cannot set desktop answer")?;
     let started = Instant::now();
-    let mut approval = json!({"answer":answer.sdp});
+    let mut approval = json!({"answer":answer});
+    if req.restart_capable {
+        approval["restartCapable"] = json!(true);
+    }
     if req.audio {
         approval["audio"] = json!(true);
     }
@@ -497,6 +572,7 @@ async fn transport(
         .await
         .map_err(|_| "session approval no longer valid")?;
     if initial.monitor != 0
+        || initial.ice_generation != 0
         || !reply_matches(req, &initial)
         || !gate.renew(started, initial.lease_ms)
         || gate.stopped()
@@ -530,10 +606,16 @@ async fn transport(
             if !send_gate.current_frame(settings) {
                 continue;
             }
-            if !matches!(
+            let delivered = matches!(
                 timeout(Duration::from_millis(300), track.write_sample(&sample)).await,
                 Ok(Ok(()))
-            ) {
+            );
+            // The old encoder or transport can retire while write_sample
+            // is pending. Its result cannot publish the new monitor.
+            if !send_gate.current_frame(settings) {
+                continue;
+            }
+            if !delivered {
                 send_gate.stop();
                 break;
             }
@@ -567,18 +649,26 @@ async fn transport(
         })
         .map_err(|_| "cannot start desktop capture")?;
     let mut batch = Vec::new();
+    let mut generation = 0;
+    let mut restart_answer = None;
     let result = loop {
         if gate.stopped() {
             break Ok(());
         }
-        while batch.len() < 8 {
+        while restart_answer.is_none() && batch.len() < 8 {
             match ice_rx.try_recv() {
                 Ok(c) => batch.push(c),
                 Err(_) => break,
             }
         }
         let now = Instant::now();
-        let mut payload = json!({"connected":peer.connection_state() == RTCPeerConnectionState::Connected, "candidates":batch});
+        let mut payload = json!({"connected":restart_answer.is_none() && peer.connection_state() == RTCPeerConnectionState::Connected, "candidates":batch});
+        if generation > 0 {
+            payload["iceGeneration"] = json!(generation);
+        }
+        if let Some(sdp) = &restart_answer {
+            payload["restartSdp"] = json!(sdp);
+        }
         if req.media_version == 1
             && let Some(label) = match gate.encoder.load(Ordering::Acquire) {
                 1 => Some("hardware"),
@@ -599,8 +689,35 @@ async fn transport(
         }
         let reply = api.update(path.into(), payload).await;
         match reply {
-            Ok(reply) if reply_matches(req, &reply) && gate.renew(now, reply.lease_ms) => {
+            Ok(reply) if reply_matches(req, &reply) && !gate.stopped() => {
                 batch.clear();
+                restart_answer = None;
+                if reply.ice_generation != generation {
+                    gate.begin_restart(reply.ice_generation);
+                    let Some(offer) = reply.offer.as_deref() else {
+                        break Err("missing ICE restart offer");
+                    };
+                    if !initial.restart_capable
+                        || !reply.restart_capable
+                        || generation >= 3
+                        || reply.ice_generation != generation + 1
+                        || !only_desktop_offer(offer, req.scope, req.audio)
+                        || !gate.extend_deadline(now, reply.lease_ms)
+                    {
+                        break Err("invalid ICE restart");
+                    }
+                    generation = reply.ice_generation;
+                    seen.clear();
+                    while ice_rx.try_recv().is_ok() {}
+                    match desktop_answer(peer, offer).await {
+                        Ok(sdp) => restart_answer = Some(sdp),
+                        Err(err) => break Err(err),
+                    }
+                    continue;
+                }
+                if !gate.extend_deadline(now, reply.lease_ms) {
+                    break Err("desktop authorization expired");
+                }
                 if let Some(worker) = &audio {
                     worker.set_muted(reply.audio_muted);
                 }
@@ -610,6 +727,9 @@ async fn transport(
                 {
                     break Err(err);
                 }
+                // Resume a suspended stream only with the renewed display,
+                // encoder settings and playback mute policy installed.
+                gate.authorized.store(true, Ordering::Release);
             }
             Err(ApiFailure::Temporary) => gate.suspend(),
             _ => break Err("desktop authorization ended"),
@@ -640,7 +760,7 @@ fn reply_matches(req: &Snapshot, reply: &Snapshot) -> bool {
         && matches!(reply.phase.as_str(), "connecting" | "active")
 }
 
-async fn add_candidates(
+pub(crate) async fn add_candidates(
     peer: &RTCPeerConnection,
     seen: &mut Vec<Candidate>,
     incoming: Vec<Candidate>,
@@ -877,6 +997,27 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restarted_channels_drain_old_messages_independently() {
+        let gate = Gate::new(Arc::new(AtomicBool::new(false)));
+        gate.link(true);
+        assert!(gate.renew(Instant::now(), Some(6000)));
+        let epoch = gate.epoch();
+        gate.begin_restart(1);
+        assert!(!gate.open() && gate.epoch() != epoch);
+        assert!(gate.renew(Instant::now(), Some(6000)));
+        assert!(!gate.input_ready() && !gate.data_ready());
+        assert!(!gate.confirm_generation(br#"{"iceGeneration":2}"#, false));
+        assert!(!gate.confirm_generation(br#"{"iceGeneration":1,"t":"release"}"#, true));
+        assert!(gate.confirm_generation(br#"{"iceGeneration":1}"#, false));
+        assert!(gate.input_ready() && !gate.data_ready());
+        assert!(gate.confirm_generation(br#"{"iceGeneration":1}"#, true));
+        assert!(gate.data_ready());
+        gate.begin_restart(2);
+        assert!(!gate.confirm_generation(br#"{"iceGeneration":1}"#, true));
+        gate.stop();
+        assert!(!gate.open());
+    }
     #[test]
     fn input_resumes_only_after_published_frame_and_ordered_acknowledgement() {
         let gate = Gate::new(Arc::new(AtomicBool::new(false)));

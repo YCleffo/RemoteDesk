@@ -113,6 +113,10 @@ impl VideoOptions {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
+    #[serde(default)]
+    pub restart_capable: bool,
+    #[serde(default)]
+    pub ice_generation: u8,
     pub id: String,
     pub scope: Scope,
     #[serde(default)]
@@ -236,7 +240,7 @@ impl HostApi {
             200 => res
                 .body_mut()
                 .with_config()
-                .limit(24 * 1024)
+                .limit(32 * 1024)
                 .read_json()
                 .map(Some)
                 .map_err(|_| ApiFailure::Invalid),
@@ -677,6 +681,7 @@ impl Host {
     fn approval(&self, generation: u64, req: &Snapshot) -> Option<Arc<AtomicBool>> {
         let mut lifecycle = self.lifecycle.lock().unwrap();
         if !req.video.valid(req.media_version)
+            || req.ice_generation != 0
             || req.monitor != 0
             || (req.monitors != 0
                 && (req.monitors < 2 || usize::from(req.monitors) != self.displays.len()))
@@ -755,6 +760,8 @@ mod tests {
 
     fn request() -> Snapshot {
         Snapshot {
+            restart_capable: false,
+            ice_generation: 0,
             id: "00000000-0000-0000-0000-000000000001".into(),
             scope: Scope::Control,
             data: DataRights::default(),
@@ -770,6 +777,19 @@ mod tests {
             candidates: vec![],
             lease_ms: None,
         }
+    }
+
+    #[test]
+    fn restart_cannot_create_or_reuse_tray_consent() {
+        let host = Host::new(vec![Default::default()]);
+        let mut req = request();
+        req.restart_capable = true;
+        assert!(host.approval(0, &req).is_none());
+        host.select(HWND::default(), host.state(), ALLOW);
+        req.ice_generation = 1;
+        assert!(host.approval(0, &req).is_none());
+        host.automatic.store(true, Ordering::Release);
+        assert!(host.approval(0, &req).is_none());
     }
 
     #[test]

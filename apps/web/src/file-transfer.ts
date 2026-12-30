@@ -1,7 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex } from '@noble/hashes/utils.js'
 import { abortableDelay } from './abortable-delay'
-import { chunkSize, fileLimit, listFiles, memoryLimit, validComponent, type DataPeer, type RemoteEntry } from './desktop-data'
+import { chunkSize, fileLimit, listFiles, memoryLimit, recoveryWaitMs, validPath, type DataPeer, type RemoteEntry } from './desktop-data'
 
 export type Transfer = { path: string[]; progress: (count: number) => void; paused: (value: boolean) => void } & (
   | { upload: File; replace?: string }
@@ -13,7 +13,7 @@ function interrupted(error: unknown) {
 
 export async function transferFile(peer: DataPeer, task: Transfer, signal: AbortSignal) {
   const { path } = task
-  if (!path.length || path.length > 16 || !path.every(validComponent)) throw Error('invalid_name')
+  if (!validPath(path)) throw Error('invalid_name')
   const sending = 'upload' in task
   if (!peer.rights.list || (sending ? !peer.rights.write || (!!task.replace && !peer.rights.replace) : !peer.rights.read)) throw Error('denied')
   const size = sending ? task.upload.size : task.entry.size
@@ -110,7 +110,7 @@ export async function transferFile(peer: DataPeer, task: Transfer, signal: Abort
   } finally {
     hash.destroy()
     if (!complete) {
-      const cleanup = AbortSignal.timeout(6500)
+      const cleanup = AbortSignal.timeout(recoveryWaitMs)
       try {
         await peer.wait(cleanup)
         await peer.request({ op: 'cancel', transfer }, cleanup)

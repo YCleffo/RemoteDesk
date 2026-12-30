@@ -169,7 +169,8 @@ impl Worker {
                     )
                     .await,
                     Ok(Ok(()))
-                ) {
+                ) && output.active(&gate) == Some(tag)
+                {
                     output.failed.store(true, Ordering::Release);
                     break;
                 }

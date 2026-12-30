@@ -102,7 +102,8 @@ type desktopExchange struct {
 	device, login, scope                       string
 	consentBy, negotiateBy, browserBy, agentBy time.Time
 	local, remote                              []candidate
-	connected                                  bool
+	established, connected                     bool
+	restart                                    desktopRestart
 }
 
 func (d *desktopExchange) deadline() time.Time {
@@ -110,8 +111,11 @@ func (d *desktopExchange) deadline() time.Time {
 		return sooner(d.consentBy, d.browserBy)
 	}
 	limit := sooner(d.browserBy, d.agentBy)
-	if !d.connected {
+	if !d.established {
 		limit = sooner(limit, d.negotiateBy)
+	}
+	if !d.restart.until.IsZero() {
+		limit = sooner(limit, d.restart.until)
 	}
 	return limit
 }
@@ -125,7 +129,9 @@ func sooner(a, b time.Time) time.Time {
 }
 
 type desktopSnapshot struct {
-	DirectOnly bool `json:"directOnly,omitempty"`
+	RestartCapable bool  `json:"restartCapable,omitempty"`
+	ICEGeneration  uint8 `json:"iceGeneration,omitempty"`
+	DirectOnly     bool  `json:"directOnly,omitempty"`
 	DesktopRights
 	MediaVersion uint8  `json:"mediaVersion,omitempty"`
 	Encoder      string `json:"encoder,omitempty"`
@@ -212,7 +218,7 @@ func (s *signalStore) timerDesktop(id string) {
 		next := sooner(v.Expires, v.desktop.deadline())
 		if !v.desktop.negotiateBy.IsZero() && now.Before(v.desktop.negotiateBy) {
 			next = sooner(next, v.desktop.negotiateBy)
-		} else if v.desktop.connected {
+		} else if v.desktop.established {
 			v.Offer, v.Answer = "", ""
 			v.desktop.local, v.desktop.remote = nil, nil
 			s.items[id] = v
@@ -254,6 +260,7 @@ func (s *signalStore) createDesktop(g Grant, login, offer string) int {
 	d := &desktopExchange{directOnly: g.DirectOnly, rights: g.DesktopRights, mediaVersion: s.presence[g.DeviceID].features.MediaVersion, device: g.DeviceID, login: login, scope: g.Scope, offerHash: sha256.Sum256([]byte(offer)),
 		consentBy: now.Add(desktopApproval), browserBy: now.Add(desktopLease)}
 	v := exchange{Offer: offer, Expires: g.Expires, desktop: d}
+	d.restart.viewer = transportIdentity(offer)
 	v.timer = time.AfterFunc(time.Until(d.deadline()), func() { s.timerDesktop(g.ID) })
 	s.items[g.ID] = v
 	return 201
@@ -345,6 +352,9 @@ func validDesktopSDP(raw, scope string, answer, audio bool) bool {
 }
 
 type desktopUpdate struct {
+	RestartCapable bool   `json:"restartCapable,omitempty"`
+	ICEGeneration  uint8  `json:"iceGeneration,omitempty"`
+	RestartSDP     string `json:"restartSdp,omitempty"`
 	DesktopRights
 	Encoder string `json:"encoder,omitempty"`
 	Monitor uint8  `json:"monitor,omitempty"`
@@ -357,6 +367,11 @@ type desktopUpdate struct {
 }
 
 func (u desktopUpdate) valid(agent bool) bool {
+	if (u.RestartCapable && (!agent || u.Answer == "")) ||
+		(u.Answer != "" && u.ICEGeneration != 0) ||
+		(u.RestartSDP != "" && (u.ICEGeneration == 0 || u.Connected || len(u.Candidates) != 0)) {
+		return false
+	}
 	if u.DesktopRights != (DesktopRights{}) && u.Answer == "" {
 		return false
 	}
@@ -391,7 +406,7 @@ func (s *signalStore) exchangeDesktop(id string, agent bool, update desktopUpdat
 		((update.AudioMuted || update.AudioUnavailable) && !d.rights.Audio) || ((update.VideoSettings != (VideoSettings{}) || update.Encoder != "") && d.mediaVersion != 1) {
 		return desktopSnapshot{}, 403
 	}
-	if (update.Monitor != 0 && (update.Monitor >= d.rights.Monitors || !d.connected)) ||
+	if (update.Monitor != 0 && (update.Monitor >= d.rights.Monitors || !d.established)) ||
 		(agent && update.Monitor != d.monitor && update.Monitor != d.shownMonitor) ||
 		(!agent && d.monitor != d.shownMonitor && update.Monitor != d.monitor) {
 		return desktopSnapshot{}, 403
@@ -402,12 +417,17 @@ func (s *signalStore) exchangeDesktop(id string, agent bool, update desktopUpdat
 	if agent && d.agentBy.IsZero() && update.Answer == "" && (update.Connected || len(update.Candidates) > 0) {
 		return desktopSnapshot{}, 409
 	}
+	if !v.applyRestart(agent, &update, now) {
+		return desktopSnapshot{}, 409
+	}
 	if agent && update.Answer != "" && d.agentBy.IsZero() {
 		v.Answer = update.Answer
+		d.restart.host = transportIdentity(v.Answer)
+		d.restart.enabled = update.RestartCapable && d.restart.host.valid() && d.restart.viewer.valid()
 		d.agentBy = now.Add(desktopLease)
 		d.negotiateBy = now.Add(desktopNegotiation)
-		s.items[id] = v
 	}
+	s.items[id] = v
 	if d.negotiateBy.IsZero() || now.Before(d.negotiateBy) {
 		dst := &d.local
 		if agent {
@@ -436,7 +456,13 @@ func (s *signalStore) exchangeDesktop(id string, agent bool, update desktopUpdat
 	}
 	if agent && !d.agentBy.IsZero() {
 		d.agentBy = now.Add(desktopLease)
-		d.connected = d.connected || update.Connected
+		if !d.established || (update.Answer == "" && update.RestartSDP == "") {
+			d.connected = update.Connected
+			if d.connected {
+				d.established = true
+				d.restart.until = time.Time{}
+			}
+		}
 		d.audioUnavailable = update.AudioUnavailable
 		d.shownMonitor = update.Monitor
 		d.encoder = update.Encoder
@@ -448,7 +474,9 @@ func (s *signalStore) exchangeDesktop(id string, agent bool, update desktopUpdat
 		d.monitor = update.Monitor
 	}
 	snap := desktopSnapshot{
-		DesktopRights: d.rights, MediaVersion: d.mediaVersion, Encoder: d.encoder,
+		RestartCapable: d.restart.enabled || (agent && d.agentBy.IsZero() && d.restart.viewer.valid()),
+		ICEGeneration:  d.restart.generation,
+		DesktopRights:  d.rights, MediaVersion: d.mediaVersion, Encoder: d.encoder,
 		DirectOnly: d.directOnly, VideoSettings: d.video, AudioMuted: d.muted, AudioUnavailable: d.audioUnavailable,
 		ID: id, Scope: d.scope, Phase: "awaiting-approval",
 	}
@@ -456,6 +484,8 @@ func (s *signalStore) exchangeDesktop(id string, agent bool, update desktopUpdat
 		snap.Phase = "connecting"
 		if d.connected {
 			snap.Phase = "active"
+		} else if d.established && !agent {
+			snap.Phase = "recovering"
 		}
 		snap.LeaseMillis = time.Until(sooner(v.Expires, d.deadline())).Milliseconds()
 	}

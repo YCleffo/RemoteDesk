@@ -60,6 +60,27 @@ export function videoPoint(rect: Pick<DOMRect, 'left' | 'top' | 'width' | 'heigh
 
 export type Zoom = { scale: number; x: number; y: number }
 export const initialZoom: Readonly<Zoom> = { scale: 1, x: 0, y: 0 }
+
+// Precision touchpads emit a stream of fractional CSS pixels. Preserve the
+// remainder within a gesture instead of turning each pixel into a Windows tick.
+export function wheelSteps() {
+  let x = 0, y = 0, last = -Infinity
+  function reset() { x = y = 0; last = -Infinity }
+  function sample(dx: number, dy: number, mode: number, now: number) {
+    if (now - last > 200) reset()
+    last = now
+    const units = mode === 1 ? 1 / 3 : mode === 2 ? 4 : 1 / 80
+    const add = (carry: number, delta: number) => (carry * delta < 0 ? 0 : carry) + delta * units
+    x = add(x, dx)
+    y = add(y, -dy)
+    const step = (value: number) => Math.max(-4, Math.min(4, Math.trunc(value))) || 0
+    const result = { x: step(x), y: step(y) }
+    x %= 1
+    y %= 1
+    return result.x || result.y ? result : undefined
+  }
+  return { reset, sample }
+}
 type Point = { x: number; y: number }
 
 export function zoomBetween(start: Zoom, ratio: number, anchor: Point, center: Point, viewport: Point, content: Point): Zoom {

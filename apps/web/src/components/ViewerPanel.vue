@@ -164,6 +164,7 @@ const errors: Record<string, string> = {
   desktop_ended: 'Сеанс завершён, отклонён или разрешение истекло.',
   desktop_denied: 'Владелец отклонил подключение на Windows.',
   desktop_signal_unavailable: 'Сеанс завершён или разрешение истекло.',
+  lease_expired: 'Связь не восстановилась до истечения разрешения.',
   secure_browser_required: 'Откройте сайт по HTTPS в браузере с WebRTC.',
   monitor_timeout: 'Новый монитор не ответил. Проверьте подключение экранов в Windows.',
   opus_unavailable: 'В браузере нет кодека Opus. Подключитесь без звука.',
@@ -199,7 +200,13 @@ function connect() {
   if (prefs.fullscreen && fullscreenSupported.value && !fullscreen.value) void toggleFullscreen(false)
   monitors.value = multi.value ? monitorCount.value : 0
   const started = startDesktop(currentDevice.value.id, scope.value, prefs.route, {
-    phase: next => { phase.value = next },
+    phase: next => {
+      if (next === 'recovering') {
+        remote.value?.release()
+        frame.value = false
+      }
+      phase.value = next
+    },
     video: next => { stream.value = next },
     stats: sample => { stats.value = sample },
     published: index => { published = index },
@@ -228,7 +235,7 @@ watch([video, stream], ([element, next], _, onCleanup) => {
   frame.value = false; videoSlow.value = false
   let callback: number | undefined
   function presented() {
-    lastFrameAt = performance.now(); frame.value = true; videoSlow.value = false
+    lastFrameAt = performance.now(); frame.value = phase.value === 'active'; videoSlow.value = false
     if (published !== undefined && session?.presentMonitor(published)) {
       switching.value = false; published = undefined
     }

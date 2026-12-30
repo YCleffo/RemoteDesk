@@ -23,6 +23,7 @@ function bitrate(value: number | undefined) {
     <template v-else>
       <dl>
         <div><dt>Маршрут</dt><dd>{{ pathLabel ?? 'Не определён' }}</dd></div>
+        <div v-if="stats.iceRestarts"><dt>Перезапуски ICE</dt><dd>{{ stats.iceRestarts }}</dd></div>
         <div v-if="stats.browserRelayProtocol"><dt>Браузер до TURN</dt><dd>{{ stats.browserRelayProtocol.toUpperCase() }}</dd></div>
         <div><dt>Сетевой RTT</dt><dd>{{ metric(stats.rttMs, 'мс') }}</dd></div>
         <div><dt>Буфер видео</dt><dd>{{ metric(stats.videoBufferMs, 'мс') }}</dd></div>

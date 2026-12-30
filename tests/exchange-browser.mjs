@@ -19,6 +19,13 @@ export function buildContract(dir) {
   assert.equal(result.status,0,'Could not compile Go contract test: '+(result.error?.message??result.stderr))
 }
 
+export function verifyContract(dir,sample) {
+  const result=spawnSync(join(dir,'contract.test.exe'),['-test.run=^TestBrowserContract$','-test.timeout=3s'],{
+    windowsHide:true,timeout:5000,encoding:'utf8',input:JSON.stringify(sample),
+  })
+  assert.equal(result.status,0,'Go signaling contract rejected generated media: '+result.stdout)
+}
+
 export async function openExchange({dir,until,cdp,evaluate,menu,escape,singleMenu}) {
   const root=join(dir,'RemoteDesk Share'), destination=join(dir,'downloads'), selection=join(dir,'picker')
   await Promise.all([mkdir(root),mkdir(destination),mkdir(selection)])
@@ -89,10 +96,7 @@ export async function openExchange({dir,until,cdp,evaluate,menu,escape,singleMen
     const answer=existsSync(answerPath)?await readFile(answerPath,'utf8'):undefined
     if(answer&&!contract){
       const {scope,offer,data,audio,monitors,directOnly}=request
-      const result=spawnSync(join(dir,'contract.test.exe'),['-test.run=^TestBrowserContract$','-test.timeout=3s'],{
-        windowsHide:true,timeout:5000,encoding:'utf8',input:JSON.stringify({scope,offer,answer,data,audio,monitors,candidates,directOnly,...video}),
-      })
-      assert.equal(result.status,0,'Go signaling contract rejected generated media: '+result.stdout)
+      verifyContract(dir,{scope,offer,answer,data,audio,monitors,candidates,directOnly,...video})
       contract=true
       console.log('GO_DESKTOP_CONTRACT_PASS: Chromium offer and candidates, Windows answer, exact consent and active lease')
     }
@@ -193,7 +197,17 @@ export async function openExchange({dir,until,cdp,evaluate,menu,escape,singleMen
     const buffer=()=>evaluate("exchangePeer.getReceivers().find(e=>e.track.kind==='video')?.jitterBufferTarget??null")
     if(await evaluate("'jitterBufferTarget' in RTCRtpReceiver.prototype")) assert.equal(await buffer(),30)
     await waitFor("document.querySelector('[data-audio]')?.textContent.includes('Включить')",'blocked autoplay')
-    await click('[data-audio]')
+    // Playback after an autoplay rejection needs an actual activation.
+    const center=await evaluate(`(() => {
+      const button=document.querySelector('[data-audio]')
+      button.scrollIntoView({block:'center'})
+      const r=button.getBoundingClientRect()
+      return {x:r.x+r.width/2,y:r.y+r.height/2}
+    })()`)
+    for (const type of ['mousePressed','mouseReleased']) {
+      await cdp('Input.dispatchMouseEvent',{type,...center,button:'left',clickCount:1})
+    }
+    await waitFor("document.querySelector('[data-audio]')?.textContent.includes('Выключить')",'audio activation')
     await profile('economy')
     await until(()=>muted===false && quality==='economy')
     await resolution(852,480)

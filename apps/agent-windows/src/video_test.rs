@@ -189,8 +189,13 @@ fn fixture(exchange: bool) {
         }
         let peer = APIBuilder::new()
             .with_media_engine(engine)
+            .with_setting_engine(super::desktop_peer::desktop_settings())
             .build()
-            .new_peer_connection(RTCConfiguration::default())
+            .new_peer_connection(RTCConfiguration {
+                bundle_policy:
+                    webrtc::peer_connection::policy::bundle_policy::RTCBundlePolicy::MaxBundle,
+                ..Default::default()
+            })
             .await
             .unwrap();
         let gate = Arc::new(Gate::new(Arc::new(AtomicBool::new(false))));
@@ -358,6 +363,56 @@ fn fixture(exchange: bool) {
                     }
                 }
                 std::fs::write(dir.join("input-received"), b"ok").unwrap();
+                if std::env::var("REMOTEDESK_FIXTURE_RESTART").as_deref() == Ok("1") {
+                    let path = dir.join("restart.sdp");
+                    while !path.exists() {
+                        sleep(Duration::from_millis(50)).await;
+                    }
+                    let offer = std::fs::read_to_string(path).unwrap();
+                    assert!(only_desktop_offer(&offer, Scope::Control, false));
+                    gate.begin_restart(1);
+                    let mut candidates = Vec::new();
+                    let sdp = offer
+                        .lines()
+                        .filter(|line| {
+                            if let Some(candidate) = line.strip_prefix("a=candidate:") {
+                                candidates.push(super::desktop_host::Candidate {
+                                    candidate: format!("candidate:{candidate}"),
+                                    sdp_mid: "0".into(),
+                                    index: 0,
+                                });
+                                return false;
+                            }
+                            *line != "a=end-of-candidates"
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\r\n")
+                        + "\r\n";
+                    super::desktop_peer::desktop_answer(&peer, &sdp)
+                        .await
+                        .unwrap();
+                    let mut gathered = peer.gathering_complete_promise().await;
+                    let _ = gathered.recv().await;
+                    let answer = peer.local_description().await.unwrap().sdp;
+                    assert!(answer.contains("a=candidate:") && answer.len() <= 7000);
+                    std::fs::write(dir.join("restart.tmp"), answer).unwrap();
+                    std::fs::rename(dir.join("restart.tmp"), dir.join("restarted.sdp")).unwrap();
+                    super::desktop_peer::add_candidates(&peer, &mut Vec::new(), candidates, 1)
+                        .await
+                        .unwrap();
+                    loop {
+                        assert_ne!(peer.connection_state(), RTCPeerConnectionState::Failed);
+                        assert!(gate.renew(Instant::now(), Some(6000)));
+                        if let Ok(Some((epoch, event))) =
+                            timeout(Duration::from_millis(200), input.recv()).await
+                            && epoch == gate.epoch()
+                        {
+                            assert!(matches!(event, Input::Release {}));
+                            break;
+                        }
+                    }
+                    std::fs::write(dir.join("recovered"), b"ok").unwrap();
+                }
                 // Send the finite pattern after the browser and host have both opened
                 // the transport, giving the receiving video pipeline time to bind.
                 sleep(Duration::from_millis(250)).await;

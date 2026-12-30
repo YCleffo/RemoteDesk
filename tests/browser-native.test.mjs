@@ -1,4 +1,5 @@
 import { stopBrowserProfile } from './browser-profile.mjs'
+import { buildContract, verifyContract } from './exchange-browser.mjs'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { spawn, spawnSync } from 'node:child_process'
@@ -20,6 +21,7 @@ const dir = await mkdtemp(join(tmpdir(), 'remotedesk-browser-peer-'))
 const hardware = process.argv.includes('--hardware')
 const videoMode = webview || hardware || process.argv.includes('--video')
 const lateInput = videoMode && process.argv.includes('--late-input')
+const restart = videoMode && process.argv.includes('--restart')
 const children = []
 let server
 let completed = false
@@ -31,7 +33,7 @@ const page = `<!doctype html><meta charset="utf-8"><title>RemoteDesk diagnostic 
 const signal = AbortSignal.timeout(20000);
 let peer, dc, step = 'prepare', decoded = 0, packets = 0;
 try {
-  peer = new RTCPeerConnection({iceServers: []});
+  peer = new RTCPeerConnection({iceServers: [], bundlePolicy:'max-bundle'});
   const videoMode = ${videoMode};
   let opened, ack, video, keyboardVersion = 0;
   if (videoMode) {
@@ -51,21 +53,32 @@ try {
     opened = new Promise(resolve => dc.onopen = resolve);
     ack = new Promise(resolve => dc.onmessage = event => resolve(event.data));
   }
-  step = 'offer';
-  await peer.setLocalDescription(await peer.createOffer());
-  if (peer.iceGatheringState !== 'complete') await new Promise(resolve => {
-    peer.onicegatheringstatechange = () => { if (peer.iceGatheringState === 'complete') resolve(); };
-    peer.onicegatheringstatechange();
-  });
-  const published = await fetch('/offer', {method:'POST', body:peer.localDescription.sdp, signal});
-  if (!published.ok) throw new Error('offer rejected');
-  step = 'answer';
-  while (true) {
-    const response = await fetch('/answer', {signal, cache:'no-store'});
-    if (response.status === 200) { await peer.setRemoteDescription({type:'answer',sdp:await response.text()}); break; }
-    if (response.status !== 204) throw new Error('answer rejected');
-    await new Promise(resolve => setTimeout(resolve,150));
+  async function negotiate(restart) {
+    step = restart ? 'restart' : 'offer';
+    const gathered = new Promise(resolve => { peer.onicecandidate = event => { if (!event.candidate) resolve(); }; });
+    await peer.setLocalDescription(await peer.createOffer({iceRestart:restart}));
+    await Promise.race([gathered, new Promise((_,reject) => signal.addEventListener('abort',reject,{once:true}))]);
+    const published = await fetch(restart?'/restart':'/offer', {method:'POST', body:peer.localDescription.sdp, signal});
+    if (!published.ok) throw new Error('offer rejected');
+    step = restart ? 'restarted' : 'answer';
+    while (true) {
+      const response = await fetch(restart?'/restarted':'/answer', {signal, cache:'no-store'});
+      if (response.status === 200) {
+        const sdp = await response.text();
+        const fragment = value => value.split('a=ice-ufrag:')[1]?.split(/\\s/)[0];
+        if (restart && fragment(sdp) === fragment(peer.remoteDescription.sdp)) throw Error('ICE did not restart');
+        if (restart) {
+          const candidates = sdp.split(/\\r?\\n/).filter(line=>line.startsWith('a=candidate:'));
+          await peer.setRemoteDescription({type:'answer',sdp:sdp.replace(/^a=(?:candidate:.*|end-of-candidates)\\r?\\n/gm,'')});
+          for (const line of candidates) await peer.addIceCandidate({candidate:line.slice(2),sdpMid:'0',sdpMLineIndex:0,usernameFragment:fragment(sdp)});
+        } else await peer.setRemoteDescription({type:'answer',sdp});
+        break;
+      }
+      if (response.status !== 204) throw new Error('answer rejected');
+      await new Promise(resolve => setTimeout(resolve,150));
+    }
   }
+  await negotiate(false);
   if (videoMode) {
     step = 'channel-open';
     await Promise.race([opened, new Promise((_,reject) => signal.addEventListener('abort',reject,{once:true}))]);
@@ -81,6 +94,20 @@ try {
       if (receipt.status === 200) break;
       if (receipt.status !== 204) throw new Error('input rejected');
       await new Promise(resolve => setTimeout(resolve,100));
+    }
+    if (${restart}) {
+      await negotiate(true);
+      step = 'recovery';
+      while ((peer.connectionState !== 'connected' || !['connected','completed'].includes(peer.iceConnectionState)) && !signal.aborted) await new Promise(resolve=>setTimeout(resolve,25));
+      signal.throwIfAborted();
+      dc.send(JSON.stringify({iceGeneration:1}));
+      dc.send(JSON.stringify({t:'release'}));
+      while (true) {
+        const receipt = await fetch('/recovered',{signal,cache:'no-store'});
+        if (receipt.status === 200) break;
+        if (receipt.status !== 204) throw Error('restart rejected');
+        await new Promise(resolve=>setTimeout(resolve,100));
+      }
     }
     step = 'decode';
     let verified = false;
@@ -147,7 +174,8 @@ function stopOwned(child) {
   }
 }
 try {
-  let hasOffer = false
+  if (restart) buildContract(dir)
+  let hasOffer = false, hasRestart = false
   let inputReads = 0
   server = createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store')
@@ -159,23 +187,33 @@ try {
       if (req.method === 'GET' && req.url === (webview ? '/?client=native':'/')) {
         res.setHeader('Content-Type','text/html; charset=utf-8'); res.end(page); return
       }
-      if (req.method === 'POST' && req.url === '/offer' && !hasOffer) {
+      if (req.method === 'POST' && ((req.url === '/offer' && !hasOffer) || (restart && req.url === '/restart' && hasOffer && !hasRestart))) {
+        if (req.url === '/restart') hasRestart = true
+        else hasOffer = true
         const offer = await body(req,7000)
-        hasOffer = true
         await writeFile(join(dir,'offer.tmp'),offer,{flag:'wx'})
-        await rename(join(dir,'offer.tmp'),join(dir,'offer.sdp'))
+        await rename(join(dir,'offer.tmp'),join(dir,req.url === '/offer' ? 'offer.sdp' : 'restart.sdp'))
         res.writeHead(201).end(); return
       }
-      if (req.method === 'GET' && req.url === '/answer') {
+      if (req.method === 'GET' && (req.url === '/answer' || (restart && req.url === '/restarted'))) {
         try {
-          const answer = await readFile(join(dir,'answer.sdp'))
+          const answer = await readFile(join(dir,req.url === '/answer' ? 'answer.sdp' : 'restarted.sdp'))
           assert.ok(answer.length <= 7000)
+          if (req.url === '/restarted') {
+            const [offer,initial,restartOffer] = await Promise.all(['offer','answer','restart'].map(name=>readFile(join(dir,name+'.sdp'),'utf8')))
+            const candidates = offer.split(/\r?\n/).filter(line=>line.startsWith('a=candidate:')).slice(0,8)
+              .map(line=>({candidate:line.slice(2),sdpMid:'0',sdpMLineIndex:0}))
+            verifyContract(dir,{scope:'control',directOnly:true,offer,answer:initial,restartOffer,restartAnswer:answer.toString(),candidates})
+          }
           res.writeHead(200,{'Content-Type':'text/plain'}).end(answer)
         } catch (e) {
           if (e.code === 'ENOENT') res.writeHead(204).end()
           else throw e
         }
         return
+      }
+      if (req.method === 'GET' && req.url === '/recovered' && restart) {
+        res.writeHead(existsSync(join(dir,'recovered')) ? 200 : 204).end(); return
       }
       if (req.method === 'GET' && req.url === '/input-received' && videoMode) {
         inputReads++
@@ -193,7 +231,7 @@ try {
             resolveResult()
           } else if (!videoMode && value === 'PASS') resolveResult()
           else {
-            const detail = /^FAIL:(prepare|offer|answer|decode|selected-pair|channel-open|input|probe):(new|connecting|connected|disconnected|failed|closed|unknown):(connecting|open|closing|closed|unknown):(\d+):(\d+)$/.exec(value)
+            const detail = /^FAIL:(prepare|offer|answer|restart|restarted|recovery|decode|selected-pair|channel-open|input|probe):(new|connecting|connected|disconnected|failed|closed|unknown):(connecting|open|closing|closed|unknown):(\d+):(\d+)$/.exec(value)
             const receipt = videoMode ? ', input polls='+inputReads+', native receipt='+existsSync(join(dir,'input-received')) : ''
             rejectResult(new Error(detail ? 'Browser WebRTC probe failed at '+detail[1]+' (state='+detail[2]+', channel='+detail[3]+', decoded='+detail[4]+', packets='+detail[5]+receipt+')' : 'Browser WebRTC probe failed'))
           }
@@ -201,14 +239,22 @@ try {
         return
       }
       res.writeHead(404).end()
-    } catch { res.writeHead(400).end(); rejectResult(new Error('Diagnostic fixture request failed')) }
+    } catch (error) {
+      res.writeHead(400).end()
+      rejectResult(error instanceof assert.AssertionError ? error : new Error('Diagnostic fixture request failed'))
+    }
   })
   server.requestTimeout = 5000
   await new Promise((resolve,reject) => { server.once('error',reject); server.listen(0,'127.0.0.1',resolve) })
-  const cargo = ownedProcess('cargo.exe',['test','-p','remotedesk-agent','--locked',videoMode ? 'browser_native_video' : 'browser_native_interop','--','--ignored'], {
-    ...process.env, REMOTEDESK_BROWSER_PEER_DIR:dir, REMOTEDESK_FIXTURE_HARDWARE:hardware?'1':'0', CARGO_BUILD_JOBS:'2'
+  const cargo = ownedProcess('cargo.exe',['test','-p','remotedesk-agent','--locked',videoMode ? 'browser_native_video' : 'browser_native_interop','--','--ignored','--nocapture'], {
+    ...process.env, REMOTEDESK_BROWSER_PEER_DIR:dir, REMOTEDESK_FIXTURE_HARDWARE:hardware?'1':'0', CARGO_BUILD_JOBS:'2',
+    REMOTEDESK_FIXTURE_RESTART:restart?'1':'0'
   })
   const cargoDone = exit(cargo)
+  cargo.stderr.on('data', chunk => {
+    const panic = /panicked at [^\r\n]+?([a-z_]+\.rs:\d+:\d+)/.exec(chunk.toString())
+    if (panic) rejectResult(new Error('Native fixture failed at '+panic[1]))
+  })
   void cargoDone.catch(rejectResult)
   // Wait for the native fixture to signal readiness before launching Chromium.
   const limit = Date.now()+60000
@@ -237,6 +283,7 @@ try {
       result, cargoDone.then(code=>assert.equal(code,0,'Native peer must acknowledge and close'))
     ])])
     if(lateInput) console.log('LATE_INPUT_PASS: keyboard v2 and release after first lease interval')
+    if(restart) console.log('ICE_RESTART_PASS: Go contract, new ICE credentials, same SCTP channel, fresh release and video')
     if(webview)console.log('WEBVIEW2_H264_PASS (Tauri, selected direct ICE pair, synthetic H.264 and release event)')
     else console.log(hardware ? 'BROWSER_HARDWARE_H264_PASS (hardware MFT, synthetic frames, selected direct ICE pair)' : videoMode ? 'BROWSER_NATIVE_H264_PASS (selected direct ICE pair; synthetic input parsed without injection)' : 'BROWSER_NATIVE_WEBRTC_PASS')
   } finally { clearTimeout(deadline) }

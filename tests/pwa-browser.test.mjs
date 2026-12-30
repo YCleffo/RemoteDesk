@@ -19,6 +19,8 @@ const browser = [
 ].find(p=>p&&existsSync(p))
 if(!browser) throw new Error('Chromium not found')
 const dist=resolve(process.env.REMOTEDESK_WEB_DIST ?? 'apps/web/dist')
+const exchangeOnly=process.argv.includes('--exchange-only')
+const withExchange=process.argv.includes('--exchange') || exchangeOnly
 assert.ok(existsSync(join(dist,'index.html')), 'Build web first')
 const dir=await mkdtemp(join(tmpdir(),'remotedesk-pwa-test-'))
 const profile=join(dir,'profile')
@@ -77,7 +79,7 @@ async function cacheSnapshot(){
   })))()`)
 }
 async function startFixture() {
-  if(process.argv.includes('--exchange'))buildContract(dir)
+  if(withExchange)buildContract(dir)
   server=createServer(async(req,res)=>{
     try{
       const path=new URL(req.url,'http://127.0.0.1').pathname
@@ -229,6 +231,28 @@ async function checkLAN(url){
   console.log('LAN_BROWSER_PASS: trusted HTTPS, matching release assets, worker, WebRTC, desktop API and anonymous denial')
 }
 
+const menu=async()=>{
+  await evaluate("document.querySelector('.viewer-menu-trigger').click()")
+  await until(()=>evaluate("!!document.querySelector('.viewer-dialog:modal')"))
+}
+const escape=async()=>{
+  for(const type of ['keyDown','keyUp']) await cdp('Input.dispatchKeyEvent',{type,key:'Escape',code:'Escape',windowsVirtualKeyCode:27})
+  await until(()=>evaluate("!document.querySelector('.viewer-dialog')"))
+  assert.equal(await evaluate("document.activeElement === document.querySelector('.viewer-menu-trigger')"),true)
+}
+const singleMenu=async()=>{
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('.viewer-session button')].filter(e=>e.getClientRects().length).map(e=>e.textContent.trim())"),['Меню'])
+}
+
+async function checkExchange() {
+  exchange=await openExchange({dir,until,cdp,evaluate,menu,escape,singleMenu})
+  desktopEnded=false
+  await exchange.run()
+  await until(()=>desktopEnded)
+  await exchange.stop()
+  exchange=undefined
+}
+
 async function checkFixture(url) {
   // Run a worker that never caches, in a separate scope on the same origin, before loading RemoteDesk.
   // A local browser/filter may add storage when it sees a worker, not on a plain HTML page.
@@ -347,18 +371,6 @@ async function checkFixture(url) {
   await until(()=>evaluate("!document.querySelector('.viewer-actions .primary').disabled"))
   assert.equal(await evaluate("!document.querySelector('.viewer-surface,.viewer-panel video')"),true)
   assert.equal(await evaluate("document.querySelector('h1').textContent"),'Просмотр')
-  const menu=async()=>{
-    await evaluate("document.querySelector('.viewer-menu-trigger').click()")
-    await until(()=>evaluate("!!document.querySelector('.viewer-dialog:modal')"))
-  }
-  const escape=async()=>{
-    for(const type of ['keyDown','keyUp']) await cdp('Input.dispatchKeyEvent',{type,key:'Escape',code:'Escape',windowsVirtualKeyCode:27})
-    await until(()=>evaluate("!document.querySelector('.viewer-dialog')"))
-    assert.equal(await evaluate("document.activeElement === document.querySelector('.viewer-menu-trigger')"),true)
-  }
-  const singleMenu=async()=>{
-    assert.deepEqual(await evaluate("[...document.querySelectorAll('.viewer-session button')].filter(e=>e.getClientRects().length).map(e=>e.textContent.trim())"),['Меню'])
-  }
   assert.equal(await evaluate("!!document.querySelector('.viewer-dialog')"),false)
   await menu()
   assert.equal(await evaluate("document.activeElement.getAttribute('aria-label')"),'Закрыть панель')
@@ -459,14 +471,7 @@ async function checkFixture(url) {
   await checkControls({evaluate,cdp,until,menu,escape,singleMenu})
   assert.equal(desktopRequest.scope,'control')
   await until(()=>desktopEnded)
-  if(process.argv.includes('--exchange')) {
-    exchange=await openExchange({dir,until,cdp,evaluate,menu,escape,singleMenu})
-    desktopEnded=false
-    await exchange.run()
-    await until(()=>desktopEnded)
-    await exchange.stop()
-    exchange=undefined
-  }
+  if(withExchange) await checkExchange()
   await evaluate(`location.hash=${JSON.stringify('#devices?local='+localProof)}`)
   await until(()=>evaluate("!!document.querySelector('#devices-title')"))
   await until(()=>evaluate("document.querySelector('.local-device')?.textContent.includes('Этот компьютер')"))
@@ -526,11 +531,24 @@ async function checkFixture(url) {
 
 try {
   const lan=process.argv.includes('--lan')
-  if(lan && process.argv.includes('--exchange'))throw Error('LAN checks are anonymous and read-only')
+  if(lan && withExchange)throw Error('LAN checks are anonymous and read-only')
   const url=lan?localHTTPS():await startFixture()
-  await launch(url,lan?'/#devices':baselinePath)
-  if(lan)await checkLAN(url)
-  else await checkFixture(url)
+  if(exchangeOnly) {
+    // Start the local fixture with its synthetic viewer already signed in.
+    authenticated=true
+    releaseBootCheck()
+    await launch(url,'/#devices')
+    await until(()=>evaluate("!!document.querySelector('button[aria-label=\"Открыть рабочий стол\"]')"))
+    await evaluate("window.originalPeer=window.RTCPeerConnection; document.querySelector('button[aria-label=\"Открыть рабочий стол\"]').click()")
+    await until(()=>evaluate("document.querySelector('.viewer-device select')?.value==='synthetic-active'"))
+    await checkExchange()
+  } else if(lan) {
+    await launch(url,'/#devices')
+    await checkLAN(url)
+  } else {
+    await launch(url,baselinePath)
+    await checkFixture(url)
+  }
 }finally{
   releaseBootCheck()
   exchange?.abort()

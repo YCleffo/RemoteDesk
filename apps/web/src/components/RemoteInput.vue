@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import type { Input } from '../desktop'
-import { initialZoom, keys, supportedKey, videoPoint, zoomBetween, type Zoom, type KeyCode, type KeyboardVersion } from '../desktop-input'
+import { initialZoom, keys, supportedKey, videoPoint, wheelSteps, zoomBetween, type Zoom, type KeyCode, type KeyboardVersion } from '../desktop-input'
 
 const props = defineProps<{
   video: HTMLVideoElement; enabled: boolean; blocked: boolean; mode: 'direct' | 'trackpad'; version: KeyboardVersion
@@ -12,6 +12,7 @@ const surface = ref<HTMLElement>()
 const zoom = ref<Zoom>({ ...initialZoom })
 const touches = new Map<number, Point>()
 const heldKeys = new Set<KeyCode>()
+const wheelMotion = wheelSteps()
 const cursor = reactive({ x: 32768, y: 32768 })
 const viewport = reactive({ w: 0, h: 0, videoW: 0, videoH: 0 })
 let pinch: { start: Zoom; x: number; y: number; distance: number; action?: 'zoom' | 'scroll' } | undefined
@@ -52,6 +53,7 @@ function position(p: Point, immediate = false) {
   }
 }
 function release() {
+  wheelMotion.reset()
   clearTimeout(longPress)
   move = undefined; flush(); pointer = undefined; touches.clear(); pinch = undefined
   if (gestureFrame) cancelAnimationFrame(gestureFrame)
@@ -124,12 +126,18 @@ function gesture() {
   if (!pinch || !pair || !Number.isFinite(fit.value) || fit.value <= 0) return
   if (!pinch.action && props.mode === 'trackpad' && props.enabled && pinch.start.scale === 1) {
     if (Math.abs(pair.distance - pinch.distance) > 9) pinch.action = 'zoom'
-    else if (Math.abs(pair.y - pinch.y) >= 16) pinch.action = 'scroll'
+    else if (Math.max(Math.abs(pair.x - pinch.x), Math.abs(pair.y - pinch.y)) >= 16) pinch.action = 'scroll'
     else return
   }
   if (pinch.action === 'scroll') {
-    const steps = Math.max(-4, Math.min(4, Math.trunc((pair.y - pinch.y) / 16)))
-    if (steps && props.enabled) { scroll(steps); pinch.y += steps * 16 }
+    const ticks = (delta: number) => Math.max(-4, Math.min(4, Math.trunc(delta / 16)))
+    const x = ticks(pinch.x - pair.x), y = ticks(pair.y - pinch.y)
+    if ((x || y) && props.enabled) {
+      position(cursor, true)
+      send({ t: 'wheel', x, y })
+      pinch.x -= x * 16
+      pinch.y += y * 16
+    }
     return
   }
   const next = zoomBetween(pinch.start, pair.distance / pinch.distance, pinch, pair,
@@ -200,9 +208,12 @@ function armDrag() { dragNext = true; emit('drag', true) }
 function wheel(event: WheelEvent) {
   if (!props.enabled || props.blocked) return
   const p = point(event)
-  if (!p) return
+  if (!p) { wheelMotion.reset(); return }
+  const mode = event.deltaMode
+  const delta = wheelMotion.sample(event.deltaX, event.deltaY, mode, performance.now())
+  if (!delta) return
   position(p, true)
-  send({ t: 'wheel', x: Math.sign(event.deltaX), y: -Math.sign(event.deltaY) })
+  send({ t: 'wheel', ...delta })
 }
 function scroll(direction: number) { position(cursor, true); send({ t: 'wheel', x: 0, y: direction }) }
 function key(event: KeyboardEvent, down: boolean) {

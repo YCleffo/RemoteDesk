@@ -71,8 +71,9 @@ export function iceConfiguration(servers: RTCIceServer[], route: Route): RTCConf
   const relay = route !== 'auto' && route !== 'direct'
   const iceServers = servers.flatMap(server => {
     const allowed = [server.urls].flat().filter(url => {
+      if (/^stun:/.test(url)) return !relay
+      if (!/^turns?:/.test(url) || !server.username || !server.credential || route === 'direct') return false
       if (route === 'auto') return true
-      if (route === 'direct') return /^stun:/.test(url)
       if (route === 'relay') return /^turns?:/.test(url)
       if (route === 'tls') return /^turns:/.test(url)
       if (route === 'tcp') return /^turn:/.test(url) && url.endsWith('?transport=tcp')

@@ -1,5 +1,18 @@
 import { describe, expect, it } from 'vitest'
-import { initialZoom, videoPoint, zoomBetween } from './desktop-input'
+import { initialZoom, videoPoint, wheelSteps, zoomBetween } from './desktop-input'
+
+it('accumulates precise wheel deltas, bounds both axes and clears stale scroll', () => {
+  const wheel = wheelSteps()
+  expect(wheel.sample(0, 35, 0, 0)).toBeUndefined()
+  expect(wheel.sample(80, 45, 0, 10)).toEqual({ x: 1, y: -1 })
+  expect(wheel.sample(-3, 6, 1, 15)).toEqual({ x: -1, y: -2 })
+  expect(wheel.sample(50, -50, 2, 20)).toEqual({ x: 4, y: 4 })
+  expect(wheel.sample(0, -65, 0, 30)).toBeUndefined()
+  expect(wheel.sample(0, -30, 0, 500)).toBeUndefined()
+  wheel.reset()
+  expect(wheel.sample(0, -60, 0, 510)).toBeUndefined()
+  expect(wheel.sample(0, 80, 0, 520)).toEqual({ x: 0, y: -1 })
+})
 
 const viewport = { x: 400, y: 600 }, content = { x: 400, y: 225 }
 

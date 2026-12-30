@@ -1,5 +1,5 @@
 import { ref, shallowReactive } from 'vue'
-import { fileLimit, listFiles, memoryLimit, validComponent, type DataPeer, type RemoteEntry } from './desktop-data'
+import { fileLimit, listFiles, memoryLimit, validPath, type DataPeer, type RemoteEntry } from './desktop-data'
 import { chooseDestination, downloadBlob, saveBlob } from './save'
 import { folderArchive, transferFile } from './file-transfer'
 
@@ -47,7 +47,7 @@ export async function droppedFiles(transfer: DataTransfer) {
   const visit = async (entry: FileSystemEntry, parent: string[]) => {
     if (selected.length >= 128) throw Error('queue_limit')
     const path = [...parent, entry.name]
-    if (!validComponent(entry.name) || path.length > 16) throw Error('invalid_name')
+    if (!validPath(path)) throw Error('invalid_name')
     if (entry.isFile) {
       const file = await new Promise<File>((yes, no) => (entry as FileSystemFileEntry).file(yes, no))
       selected.push({ path, file })
@@ -91,6 +91,9 @@ export function fileQueue(peer: DataPeer) {
 
   async function run(job: Job, signal: AbortSignal) {
     const path = job.path
+    await peer.wait(signal)
+    signal.throwIfAborted()
+    job.state = 'running'
     const progress = (count: number) => { job.bytes = count }
     const paused = (value: boolean) => { job.state = value ? 'paused' : 'running' }
     const refresh = () => { revision.value++ }
@@ -136,7 +139,7 @@ export function fileQueue(peer: DataPeer) {
     if (!job) return
     const stop = new AbortController()
     active = { job, stop }
-    job.state = 'running'; job.bytes = 0; job.message = ''
+    job.state = 'paused'; job.bytes = 0; job.message = ''
     try {
       await run(job, stop.signal)
       job.state = 'verified'
@@ -161,7 +164,7 @@ export function fileQueue(peer: DataPeer) {
     if (closed) throw Error('ended')
     if (items.length + jobs.length > 128) throw Error('queue_limit')
     for (const { path, upload, download } of items) {
-      if (path.length > 16 || !path.length || !path.every(validComponent)) throw Error('invalid_name')
+      if (!validPath(path)) throw Error('invalid_name')
       if ((upload?.size ?? download?.size ?? 0) > fileLimit) throw Error('size_limit')
     }
     for (const item of items) {
@@ -191,8 +194,10 @@ export function fileQueue(peer: DataPeer) {
     if (!peer.rights.read) throw Error('denied')
     if (closed) throw Error('ended')
     if (!entry.folder && entry.size > fileLimit) throw Error('size_limit')
+    const path = [...parent, entry.name]
+    if (!validPath(path)) throw Error('invalid_name')
     const destination = await chooseDestination(entry.name + (entry.folder ? '.zip' : ''), entry.size)
-    enqueue([{ path: [...parent, entry.name], download: entry, destination }])
+    enqueue([{ path, download: entry, destination }])
   }
   function cancel(job: Job) {
     if (active?.job === job) active.stop.abort()
@@ -206,8 +211,9 @@ export function fileQueue(peer: DataPeer) {
       if (!peer.rights.replace || !job.conflict) throw Error('denied')
       job.replacement = job.conflict.version
     } else if (choice === 'rename') {
-      if (!name || !validComponent(name)) throw Error('invalid_name')
-      job.path = [...job.path.slice(0, -1), name]
+      const path = [...job.path.slice(0, -1), name ?? '']
+      if (!validPath(path)) throw Error('invalid_name')
+      job.path = path
     }
     job.conflict = undefined; job.state = 'waiting'; job.message = ''
     void pump()

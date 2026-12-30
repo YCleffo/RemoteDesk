@@ -5,6 +5,7 @@ class FakePeer {
   static last: FakePeer
   static stats = vi.fn<() => Promise<RTCStatsReport>>()
   connectionState: RTCPeerConnectionState = 'new'
+  iceConnectionState: RTCIceConnectionState = 'connected'
   remoteDescription: RTCSessionDescriptionInit | null = null
   onconnectionstatechange: (() => void) | null = null
   close = vi.fn()
@@ -15,8 +16,10 @@ class FakePeer {
   }
   createDataChannel = vi.fn(() => this.input)
   addTransceiver = vi.fn(() => ({ setCodecPreferences: vi.fn() }))
-  createOffer = vi.fn(async () => ({ type: 'offer' as const, sdp: 'test-offer' }))
-  setConfiguration = vi.fn()
+  createOffer = vi.fn(async (options?: RTCOfferOptions) => ({ type: 'offer' as const, sdp: options?.iceRestart ? 'new-offer' : 'test-offer' }))
+  config: RTCConfiguration = {}
+  setConfiguration = vi.fn((config: RTCConfiguration) => { this.config = config })
+  getConfiguration = () => this.config
   setLocalDescription = vi.fn(async () => undefined)
   setRemoteDescription = vi.fn(async (description: RTCSessionDescriptionInit) => {
     this.remoteDescription = description
@@ -31,18 +34,35 @@ class FakePeer {
 const sessionId = '00000000-0000-4000-8000-000000000001'
 const endpoint = '/api/v1/desktop/' + sessionId
 
-function run(scope: Scope = 'view') {
+function run(scope: Scope = 'view', restartCapable = false, lostCreation = false, iceServers: RTCIceServer[] = []) {
   let revoked = false
   let offline = false
   let replyScope = scope
+  let recovery = false
+  let generation = 0
+  let loseReply = false
+  const offers: string[] = []
+  const creates: string[] = []
   const fetch = vi.fn(async (url: string, init: RequestInit) => {
-    if (url === '/api/v1/desktop' && init.method === 'POST') return Response.json({ id: sessionId }, { status: 201 })
-    if (url === endpoint + '/ice') return Response.json({ iceServers: [] })
+    if (url === '/api/v1/desktop' && init.method === 'POST') {
+      creates.push(String(init.body))
+      if (lostCreation && creates.length === 1) throw new TypeError('reply lost')
+      return Response.json({ id: sessionId }, { status: lostCreation ? 200 : 201 })
+    }
+    if (url === endpoint + '/ice') return Response.json({ iceServers })
     if (url === endpoint && init.method === 'DELETE') return new Response(null, { status: 204 })
     if (url === endpoint && init.method === 'POST' && offline) return Response.json({ error: 'busy' }, { status: 503 })
-    if (url === endpoint && init.method === 'POST') return revoked
-      ? Response.json({ error: 'desktop_ended' }, { status: 404 })
-      : Response.json({ id: sessionId, scope: replyScope, phase: 'active', answer: 'test-answer', leaseMs: 6000 })
+    if (url === endpoint && init.method === 'POST') {
+      if (revoked) return Response.json({ error: 'desktop_ended' }, { status: 404 })
+      const update = JSON.parse(String(init.body))
+      if (update.restartSdp) {
+        offers.push(update.restartSdp)
+        generation = update.iceGeneration
+        if (loseReply) { loseReply = false; throw new TypeError('connection lost') }
+      }
+      return Response.json({ id: sessionId, scope: replyScope, phase: recovery ? 'recovering' : 'active',
+        restartCapable, iceGeneration: generation, answer: !generation ? 'test-answer' : recovery && !iceServers.length ? undefined : 'new-answer', leaseMs: 6000 })
+    }
     throw new Error('Unexpected test request: ' + url)
   })
   vi.stubGlobal('fetch', fetch)
@@ -51,7 +71,10 @@ function run(scope: Scope = 'view') {
   const outcome = session.done.catch((error: unknown) => error)
   const polls = () => fetch.mock.calls.filter(([url, init]) => url === endpoint && init.method === 'POST').length
   return {
-    ...session, outcome, hooks, polls, revoke: () => { revoked = true },
+    ...session, outcome, hooks, polls, offers, creates, revoke: () => { revoked = true },
+    loseRestartReply: () => { loseReply = true },
+    recovering: (value: boolean) => { recovery = value },
+    staleGeneration: () => { generation = 0 },
     suspend: (value: boolean) => { offline = value },
     changeScope: (value: Scope) => { replyScope = value },
   }
@@ -68,6 +91,102 @@ beforeEach(() => {
   })
 })
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers() })
+
+it('recovers a lost create response once with identical UUID, offer and permissions', async () => {
+  const session = run('control', false, true)
+  await vi.advanceTimersByTimeAsync(310)
+  expect(session.creates).toHaveLength(2)
+  expect(session.creates[1]).toEqual(session.creates[0])
+  expect(session.hooks.phase).toHaveBeenLastCalledWith('active')
+  expect(FakePeer.last.createOffer).toHaveBeenCalledOnce()
+  session.close()
+  await session.outcome
+})
+
+it('restarts the same peer after a host outage and retries the same offer before reopening input', async () => {
+  const session = run('control', true)
+  await vi.advanceTimersByTimeAsync(0)
+  const peer = FakePeer.last
+  session.recovering(true)
+  session.loseRestartReply()
+  await vi.advanceTimersByTimeAsync(2300)
+  expect(session.hooks.phase).toHaveBeenLastCalledWith('recovering')
+  expect(peer.createOffer).toHaveBeenCalledTimes(2)
+  expect(peer.createOffer).toHaveBeenLastCalledWith({ iceRestart: true })
+  expect(session.offers).toEqual(['new-offer', 'new-offer'])
+  session.send({ t: 'text', text: 'stale' })
+  expect(peer.input.send).toHaveBeenCalledTimes(1)
+  peer.iceConnectionState = 'checking'
+  session.recovering(false)
+  await vi.advanceTimersByTimeAsync(350)
+  expect(peer.remoteDescription?.sdp).toBe('new-answer')
+  expect(session.hooks.phase).toHaveBeenLastCalledWith('recovering')
+  expect(peer.input.send).toHaveBeenCalledTimes(1)
+  peer.iceConnectionState = 'connected'
+  await vi.advanceTimersByTimeAsync(350)
+  expect(peer.input.send).toHaveBeenLastCalledWith('{"iceGeneration":1}')
+  expect(session.hooks.phase).toHaveBeenLastCalledWith('active')
+  session.send({ t: 'text', text: 'fresh' })
+  expect(peer.input.send).toHaveBeenLastCalledWith('{"t":"text","text":"fresh"}')
+  session.staleGeneration()
+  await vi.advanceTimersByTimeAsync(800)
+  expect(await session.outcome).toMatchObject({ message: 'invalid_session' })
+  expect(peer.close).toHaveBeenCalledOnce()
+})
+
+it('does not renegotiate a short disconnect or resume a revoked restart', async () => {
+  const session = run('control', true)
+  await vi.advanceTimersByTimeAsync(0)
+  const peer = FakePeer.last
+  peer.connectionState = 'disconnected'
+  peer.onconnectionstatechange?.()
+  expect(session.hooks.phase).toHaveBeenLastCalledWith('recovering')
+  peer.connectionState = 'connected'
+  peer.onconnectionstatechange?.()
+  await vi.advanceTimersByTimeAsync(800)
+  expect(session.offers).toEqual([])
+  expect(session.hooks.phase).toHaveBeenLastCalledWith('active')
+  session.recovering(true)
+  peer.connectionState = 'disconnected'
+  peer.onconnectionstatechange?.()
+  await vi.advanceTimersByTimeAsync(1800)
+  expect(session.offers).toEqual(['new-offer'])
+  session.revoke()
+  await vi.advanceTimersByTimeAsync(350)
+  expect(await session.outcome).toMatchObject({ code: 'desktop_ended' })
+  expect(peer.setRemoteDescription).toHaveBeenCalledOnce()
+  expect(peer.close).toHaveBeenCalledOnce()
+})
+
+it('ends a stalled restart even if renewal replies keep arriving', async () => {
+  const session = run('view', true)
+  await vi.advanceTimersByTimeAsync(0)
+  session.recovering(true)
+  await vi.advanceTimersByTimeAsync(15000)
+  expect(session.offers).toEqual(['new-offer'])
+  expect(await session.outcome).toMatchObject({ message: 'peer_unreachable' })
+  expect(FakePeer.last.createDataChannel).not.toHaveBeenCalled()
+})
+
+it('tries authenticated relay once when a fresh automatic ICE negotiation stalls', async () => {
+  const turn = {urls: ['turn:example.test:3478'], username: 'test', credential: 'test'}
+  const session = run('control', true, false, [{urls: 'stun:example.test:3478'}, turn])
+  await vi.advanceTimersByTimeAsync(0)
+  session.recovering(true)
+  await vi.advanceTimersByTimeAsync(5800)
+  expect(session.offers).toHaveLength(1)
+  expect(FakePeer.last.config.iceTransportPolicy).toBe('all')
+  await vi.advanceTimersByTimeAsync(1200)
+  expect(FakePeer.last.config).toMatchObject({iceTransportPolicy: 'relay', iceServers: [turn]})
+  expect(session.offers).toHaveLength(2)
+  session.recovering(false)
+  await vi.advanceTimersByTimeAsync(350)
+  expect(session.hooks.phase).toHaveBeenLastCalledWith('active')
+  expect(FakePeer.last.input.send).toHaveBeenLastCalledWith('{"iceGeneration":2}')
+  expect(session.creates).toHaveLength(1)
+  session.close()
+  await session.outcome
+})
 
 it('keeps renewing the session if reading statistics fails', async () => {
   FakePeer.stats.mockRejectedValue(new Error('Browser statistics unavailable'))

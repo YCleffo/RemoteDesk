@@ -10,6 +10,9 @@ export const rightNames: Record<Right, string> = {
 export const chunkSize = 12 * 1024
 export const fileLimit = 1024 ** 3
 export const memoryLimit = 128 * 1024 ** 2
+// Includes the disconnect grace period and one ICE negotiation. Closing
+// the session still terminates the wait as soon as the grant is lost.
+export const recoveryWaitMs = 15_000
 const packetLimit = 16 * 1024
 
 export function validRights(scope: string, data: DataRights) {
@@ -94,11 +97,12 @@ export class DataLink implements DataPeer {
   }
 
   async wait(signal: AbortSignal) {
-    const deadline = performance.now() + 6500
+    const deadline = performance.now() + recoveryWaitMs
     while (!this.disposed && (!this.active || !this.allowed() || this.channel.readyState !== 'open')) {
       if (performance.now() >= deadline) throw Error('timeout')
       await abortableDelay(80, signal)
     }
+    signal.throwIfAborted()
     if (this.disposed) throw Error('ended')
   }
 
@@ -144,8 +148,14 @@ export function validComponent(value: string) {
     !/^\.remotedesk-/i.test(value) && !/^(con|prn|aux|nul|clock\$|conin\$|conout\$|(?:com|lpt)[0-9¹²³]) *(?:\.|$)/i.test(value)
 }
 
+export function validPath(path: string[]) {
+  return path.length > 0 && path.length <= 16 && path.every(name => typeof name === 'string' && validComponent(name)) &&
+    new TextEncoder().encode(path.join('')).length <= 1024
+}
+
 export async function listFiles(peer: DataPeer, path: string[], signal: AbortSignal) {
   if (!peer.rights.list) throw Error('denied')
+  if (path.length && !validPath(path)) throw Error('invalid_name')
   const entries: RemoteEntry[] = []
   let next: unknown = 0
   do {

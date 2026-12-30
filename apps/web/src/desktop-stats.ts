@@ -2,6 +2,7 @@ type Path = 'direct' | 'relay' | 'unknown'
 
 export type DesktopStats = {
   path: Path
+  iceRestarts?: number
   browserRelayProtocol?: 'udp' | 'tcp' | 'tls'
   rttMs?: number
   resolution?: { width: number; height: number }
