@@ -133,6 +133,63 @@ mod tests {
         assert!(validate_offer(&format!("{sdp}m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n")).is_err());
         assert!(validate_offer(&sdp.replace("5000", "9999")).is_err());
     }
+    async fn connect(a: &RTCPeerConnection, b: &RTCPeerConnection) {
+        let offer = a.create_offer(None).await.unwrap();
+        let mut gathered = a.gathering_complete_promise().await;
+        a.set_local_description(offer).await.unwrap();
+        let _ = gathered.recv().await;
+        let sdp = answer(b, a.local_description().await.unwrap().sdp)
+            .await
+            .unwrap();
+        a.set_remote_description(RTCSessionDescription::answer(sdp).unwrap())
+            .await
+            .unwrap();
+    }
+
+    // Transport-level denial is independent of the viewer and SDP checks.
+    // Only in-memory peers are involved, with no desktop, input or file access.
+    #[test]
+    fn view_only_input_and_ungranted_file_channels_are_closed() {
+        use crate::{
+            desktop_host::Scope,
+            desktop_peer::{Gate, register_channels},
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for (scope, label) in [
+                (Scope::View, "desktop-input-v1"),
+                (Scope::Control, crate::exchange::LABEL),
+            ] {
+                let viewer = create().await.unwrap();
+                let host = create().await.unwrap();
+                let (input, mut events) = mpsc::channel(1);
+                let gate = Arc::new(Gate::new(Arc::new(AtomicBool::new(false))));
+                register_channels(&host, scope, None, gate, input);
+                let channel = viewer.create_data_channel(label, None).await.unwrap();
+                let closed = Arc::new(Notify::new());
+                watch_channel_close(&channel, &closed);
+                let result = timeout(DEADLINE, async {
+                    connect(&viewer, &host).await;
+                    closed.notified().await;
+                })
+                .await;
+                let (client, server) = timeout(DEADLINE, async {
+                    tokio::join!(viewer.close(), host.close())
+                })
+                .await
+                .expect("peer shutdown timed out");
+                client.unwrap();
+                server.unwrap();
+                result.expect("a refused channel should be closed by the host");
+                assert!(events.try_recv().is_err());
+            }
+        });
+    }
+
     #[test]
     fn native_data_channel_roundtrip() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -168,16 +225,7 @@ mod tests {
                 })
             }));
             let result = timeout(DEADLINE, async {
-                let offer = a.create_offer(None).await.unwrap();
-                let mut gathered = a.gathering_complete_promise().await;
-                a.set_local_description(offer).await.unwrap();
-                let _ = gathered.recv().await;
-                let sdp = answer(&b, a.local_description().await.unwrap().sdp)
-                    .await
-                    .unwrap();
-                a.set_remote_description(RTCSessionDescription::answer(sdp).unwrap())
-                    .await
-                    .unwrap();
+                connect(&a, &b).await;
                 assert_eq!(ack_rx.recv().await, Some(()));
                 assert_eq!(responded.recv().await, Some(()));
 

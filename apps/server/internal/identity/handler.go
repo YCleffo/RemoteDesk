@@ -311,6 +311,7 @@ func (a *API) logout(w http.ResponseWriter, r *http.Request) {
 }
 
 type Device struct {
+	HostFeatures
 	ID      string    `json:"id"`
 	Name    string    `json:"name"`
 	Created time.Time `json:"createdAt"`
@@ -337,7 +338,9 @@ func (a *API) devices(w http.ResponseWriter, r *http.Request) {
 			internal(w, err)
 			return
 		}
-		d.Online = !d.Revoked && a.signals.desktopPresence(d.ID)
+		if !d.Revoked {
+			d.Online, d.HostFeatures = a.signals.desktopPresence(d.ID)
+		}
 		list = append(list, d)
 	}
 	if err = rows.Err(); err != nil {
@@ -501,6 +504,7 @@ func (a *API) agentMe(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
+	d.Online, d.HostFeatures = a.signals.desktopPresence(d.ID)
 	respond(w, 200, d)
 }
 func (a *API) revokeDevice(w http.ResponseWriter, r *http.Request) {
@@ -537,13 +541,15 @@ func (a *API) revokeDevice(w http.ResponseWriter, r *http.Request) {
 }
 
 type Grant struct {
-	ID       string    `json:"id"`
-	DeviceID string    `json:"deviceId"`
-	Scope    string    `json:"scope"`
-	Expires  time.Time `json:"expiresAt"`
-	Created  time.Time `json:"createdAt,omitzero"`
-	Active   bool      `json:"active"`
-	Kind     string    `json:"kind,omitempty"`
+	DesktopRights
+	DirectOnly bool      `json:"directOnly,omitempty"`
+	ID         string    `json:"id"`
+	DeviceID   string    `json:"deviceId"`
+	Scope      string    `json:"scope"`
+	Expires    time.Time `json:"expiresAt"`
+	Created    time.Time `json:"createdAt,omitzero"`
+	Active     bool      `json:"active"`
+	Kind       string    `json:"kind,omitempty"`
 }
 
 func (a *API) grants(w http.ResponseWriter, r *http.Request) {
@@ -565,7 +571,7 @@ func (a *API) grants(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if g.Active && g.Kind == "desktop" {
-			g.Active = a.signals.desktopExists(g.ID)
+			g.DesktopRights, g.Active = a.signals.desktopRights(g.ID)
 		}
 		list = append(list, g)
 	}

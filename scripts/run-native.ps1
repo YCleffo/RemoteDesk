@@ -1,9 +1,18 @@
-param([switch]$Release)
+param([switch]$Release, [string]$Origin)
 $ErrorActionPreference = 'Stop'
-Set-Location (Split-Path $PSScriptRoot -Parent)
+$root = Split-Path $PSScriptRoot -Parent
 $profile = if ($Release) { 'release' } else { 'debug' }
-$viewer = Join-Path (Get-Location) "target/$profile/remotedesk-native.exe"
+$viewer = Join-Path $root "target/$profile/remotedesk-native.exe"
 if (!(Test-Path -LiteralPath $viewer -PathType Leaf)) { throw 'Build the native viewer first' }
-# The executable itself verifies the fixed loopback API without proxy or redirects.
-& $viewer
-if ($LASTEXITCODE -ne 0) { throw 'Native viewer failed. Ensure the trusted local RemoteDesk web/API stack is running.' }
+$original = $env:REMOTEDESK_ORIGIN
+try {
+    if ($PSBoundParameters.ContainsKey('Origin')) {
+        if ([string]::IsNullOrWhiteSpace($Origin)) { throw 'Specify the trusted web origin' }
+        $env:REMOTEDESK_ORIGIN = $Origin
+    }
+    # The executable itself verifies the selected API without proxy or redirects.
+    & $viewer | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Native viewer failed. Check REMOTEDESK_ORIGIN and the trusted web/API stack.' }
+} finally {
+    $env:REMOTEDESK_ORIGIN = $original
+}

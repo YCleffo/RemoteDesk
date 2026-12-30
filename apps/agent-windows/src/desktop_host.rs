@@ -28,6 +28,44 @@ pub enum Scope {
     Control,
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DataRights {
+    pub list: bool,
+    pub read: bool,
+    pub write: bool,
+    pub folders: bool,
+    pub replace: bool,
+    pub clipboard: bool,
+}
+
+impl DataRights {
+    pub fn any(self) -> bool {
+        self != Self::default()
+    }
+
+    pub fn valid(self, scope: Scope) -> bool {
+        !self.any()
+            || (scope == Scope::Control
+                && (!(self.read || self.write) || self.list)
+                && (!(self.folders || self.replace) || self.write))
+    }
+
+    fn labels(self) -> impl Iterator<Item = &'static str> {
+        [
+            (self.list, "Папка обмена: %USERPROFILE%\\RemoteDesk Share"),
+            (self.list, "Показывать список файлов и папок"),
+            (self.read, "Читать файлы с ПК"),
+            (self.write, "Записывать новые файлы на ПК"),
+            (self.folders, "Создавать папки"),
+            (self.replace, "Заменять существующие файлы"),
+            (self.clipboard, "Буфер обмена в обе стороны"),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, label)| enabled.then_some(label))
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Candidate {
@@ -37,11 +75,62 @@ pub struct Candidate {
     pub index: u16,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Quality {
+    #[default]
+    #[serde(rename = "")]
+    Balanced,
+    Economy,
+    Detail,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VideoOptions {
+    pub quality: Quality,
+    pub fps: u8,
+    pub max_kbps: u16,
+    pub software: bool,
+}
+
+impl VideoOptions {
+    pub fn valid(self, version: u8) -> bool {
+        match version {
+            0 => self == Self::default(),
+            1 => {
+                matches!(self.fps, 0 | 10 | 15 | 20 | 24 | 30)
+                    && matches!(
+                        self.max_kbps,
+                        0 | 500 | 750 | 1000 | 1500 | 2000 | 2500 | 3000 | 4000
+                    )
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub id: String,
     pub scope: Scope,
+    #[serde(default)]
+    pub data: DataRights,
+    #[serde(default)]
+    pub audio: bool,
+    #[serde(default)]
+    pub monitors: u8,
+    #[serde(default)]
+    pub monitor: u8,
+    #[serde(default)]
+    pub audio_muted: bool,
+    #[serde(default)]
+    pub direct_only: bool,
+    #[serde(flatten)]
+    pub video: VideoOptions,
+    #[serde(default)]
+    pub media_version: u8,
     pub phase: String,
     pub offer: Option<String>,
     #[serde(default)]
@@ -158,8 +247,12 @@ impl HostApi {
         }
     }
 
-    fn discover(&self) -> Result<Option<Snapshot>, ApiFailure> {
-        self.call("/agent/desktop", "POST", json!({}))
+    fn discover(&self, monitors: usize) -> Result<Option<Snapshot>, ApiFailure> {
+        self.call(
+            "/agent/desktop",
+            "POST",
+            json!({"dataVersion":1,"mediaVersion":1,"monitorCount":monitors}),
+        )
     }
 
     pub async fn ice(&self, path: String) -> Result<IceConfig, ApiFailure> {
@@ -187,6 +280,18 @@ impl HostApi {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExtraRights {
+    pub data: DataRights,
+    pub audio: bool,
+    pub monitors: u8,
+}
+impl ExtraRights {
+    pub fn any(self) -> bool {
+        self != Self::default()
+    }
+}
+
 #[derive(Clone)]
 pub enum State {
     Connecting,
@@ -198,10 +303,12 @@ pub enum State {
     Pending {
         id: String,
         scope: Scope,
+        rights: ExtraRights,
         decision: Option<bool>,
     },
     Sharing {
         scope: Scope,
+        rights: ExtraRights,
         cancel: Arc<AtomicBool>,
         automatic: bool,
     },
@@ -218,11 +325,12 @@ pub struct Host {
     lifecycle: Mutex<Lifecycle>,
     automatic: AtomicBool,
     editing_policy: AtomicBool,
-    display: usize,
+    displays: Vec<super::capture::Monitor>,
 }
 
 impl Host {
-    pub fn new(display: usize) -> Arc<Self> {
+    pub fn new(displays: Vec<super::capture::Monitor>) -> Arc<Self> {
+        assert!((1..=8).contains(&displays.len()));
         Arc::new(Self {
             stopped: AtomicBool::new(false),
             lifecycle: Mutex::new(Lifecycle {
@@ -232,7 +340,7 @@ impl Host {
             }),
             automatic: AtomicBool::new(false),
             editing_policy: AtomicBool::new(false),
-            display,
+            displays,
         })
     }
     pub fn stop(&self) {
@@ -310,9 +418,35 @@ impl Host {
             let _ = unsafe { AppendMenuW(menu, flag, id, PCWSTR(wide.as_ptr())) };
         };
         add(MF_STRING | MF_GRAYED, 0, self.status(&state));
+        if let State::Pending { rights, .. } | State::Sharing { rights, .. } = &state {
+            if rights.monitors > 1 {
+                add(
+                    MF_STRING | MF_GRAYED,
+                    0,
+                    &format!("Переключение между мониторами ({})", rights.monitors),
+                );
+            } else {
+                add(
+                    MF_STRING | MF_GRAYED,
+                    0,
+                    &format!("Только монитор с индексом {}", self.displays[0].index),
+                );
+            }
+            if rights.audio {
+                add(
+                    MF_STRING | MF_GRAYED,
+                    0,
+                    "Передавать весь звук воспроизведения ПК",
+                );
+            }
+            for label in rights.data.labels() {
+                add(MF_STRING | MF_GRAYED, 0, label);
+            }
+        }
         match &state {
             State::Pending {
                 scope,
+                rights,
                 decision: None,
                 ..
             } => {
@@ -320,7 +454,13 @@ impl Host {
                     MF_STRING,
                     ALLOW as usize,
                     match scope {
+                        Scope::View if rights.any() => {
+                            "Разрешить просмотр и указанные права один раз"
+                        }
                         Scope::View => "Разрешить просмотр один раз",
+                        Scope::Control if rights.any() => {
+                            "Разрешить управление и указанные права один раз"
+                        }
                         Scope::Control => "Разрешить управление один раз",
                     },
                 );
@@ -361,7 +501,7 @@ impl Host {
             let note = HSTRING::from(format!(
                 "{}\nМонитор: {}\nДоступ без подтверждения: {}",
                 self.tooltip(),
-                self.display,
+                self.displays[0].index,
                 if self.automatic.load(Ordering::Acquire) {
                     "включён"
                 } else {
@@ -410,7 +550,7 @@ impl Host {
                 MessageBoxW(
                     Some(hwnd),
                     w!(
-                        "Разрешить вашему аккаунту просмотр и управление этим монитором без нажатия кнопки на ПК? Режим действует до закрытия агента или блокировки Windows. Его можно отключить в меню RemoteDesk."
+                        "Разрешить вашему аккаунту просмотр и управление этим монитором без нажатия кнопки на ПК? Режим действует до закрытия агента или блокировки Windows. Другие мониторы, звук, файлы и буфер обмена всегда требуют подтверждения. Режим отключается в меню RemoteDesk."
                     ),
                     w!("RemoteDesk — доступ без подтверждения"),
                     MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
@@ -428,8 +568,24 @@ impl Host {
             return;
         }
         match (menu_state, state) {
-            (State::Pending { id: shown, .. }, State::Pending { id, decision, .. })
-                if shown == *id && decision.is_none() && matches!(selection, ALLOW | DENY) =>
+            (
+                State::Pending {
+                    id: shown,
+                    scope: shown_scope,
+                    rights: shown_rights,
+                    ..
+                },
+                State::Pending {
+                    id,
+                    scope,
+                    rights,
+                    decision,
+                },
+            ) if shown == *id
+                && shown_scope == *scope
+                && shown_rights == *rights
+                && decision.is_none()
+                && matches!(selection, ALLOW | DENY) =>
             {
                 *decision = Some(selection == ALLOW)
             }
@@ -469,7 +625,7 @@ impl Host {
                 api.reconnect();
                 api_generation = generation;
             }
-            let reply = api.discover();
+            let reply = api.discover(self.displays.len());
             if self.lifecycle.lock().unwrap().generation != generation {
                 if let Ok(Some(req)) = reply
                     && uuid(&req.id)
@@ -482,7 +638,7 @@ impl Host {
                 Ok(Some(req)) if req.phase == "awaiting-approval" && uuid(&req.id) => {
                     if let Some(cancel) = self.approval(generation, &req) {
                         if let Err(reason) =
-                            super::desktop_peer::serve(&api, &req, self.display, cancel)
+                            super::desktop_peer::serve(&api, &req, self.displays.clone(), cancel)
                         {
                             eprintln!("RemoteDesk Host: {reason}");
                         }
@@ -520,7 +676,15 @@ impl Host {
 
     fn approval(&self, generation: u64, req: &Snapshot) -> Option<Arc<AtomicBool>> {
         let mut lifecycle = self.lifecycle.lock().unwrap();
-        if self.stopped.load(Ordering::Acquire)
+        if !req.video.valid(req.media_version)
+            || req.monitor != 0
+            || (req.monitors != 0
+                && (req.monitors < 2 || usize::from(req.monitors) != self.displays.len()))
+            || !req.data.valid(req.scope)
+            || !req.offer.as_deref().is_some_and(|offer| {
+                super::desktop_peer::only_desktop_offer(offer, req.scope, req.audio)
+            })
+            || self.stopped.load(Ordering::Acquire)
             || self.editing_policy.load(Ordering::Acquire)
             || lifecycle.generation != generation
             || matches!(lifecycle.phase, State::Paused | State::Revoked)
@@ -528,15 +692,23 @@ impl Host {
             return None;
         }
         let state = &mut lifecycle.phase;
-        let automatic = self.automatic.load(Ordering::Acquire);
+        let requested = ExtraRights {
+            data: req.data,
+            audio: req.audio,
+            monitors: req.monitors,
+        };
+        // A separate local approval is required for every additional right.
+        let automatic = !requested.any() && self.automatic.load(Ordering::Acquire);
         let mut approved = false;
         if let State::Pending {
             id,
             scope,
+            rights,
             decision,
         } = &*state
             && *id == req.id
             && *scope == req.scope
+            && *rights == requested
         {
             if *decision == Some(false) {
                 return None;
@@ -547,16 +719,18 @@ impl Host {
             let cancel = Arc::new(AtomicBool::new(false));
             *state = State::Sharing {
                 scope: req.scope,
+                rights: requested,
                 cancel: cancel.clone(),
                 automatic: automatic && !approved,
             };
             return Some(cancel);
         }
-        if !matches!(&*state, State::Pending { id, scope, .. } if *id == req.id && *scope == req.scope)
+        if !matches!(&*state, State::Pending { id, scope, rights, .. } if *id == req.id && *scope == req.scope && *rights == requested)
         {
             *state = State::Pending {
                 id: req.id.clone(),
                 scope: req.scope,
+                rights: requested,
                 decision: None,
             };
         }
@@ -564,7 +738,7 @@ impl Host {
     }
 }
 
-fn uuid(value: &str) -> bool {
+pub(crate) fn uuid(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(i, b)| {
             if matches!(i, 8 | 13 | 18 | 23) {
@@ -583,16 +757,138 @@ mod tests {
         Snapshot {
             id: "00000000-0000-0000-0000-000000000001".into(),
             scope: Scope::Control,
+            data: DataRights::default(),
+            audio: false,
+            monitors: 0,
+            monitor: 0,
+            audio_muted: false,
+            video: VideoOptions::default(),
+            direct_only: false,
+            media_version: 1,
             phase: "awaiting-approval".into(),
-            offer: None,
+            offer: Some("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=recvonly\r\na=rtpmap:102 H264/90000\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n".into()),
             candidates: vec![],
             lease_ms: None,
         }
     }
 
     #[test]
+    fn video_preferences_are_versioned_and_bounded() {
+        let req: Snapshot = serde_json::from_str(r#"{"id":"x","scope":"view","phase":"connecting","directOnly":true,"mediaVersion":1,"quality":"detail","maxKbps":1500,"fps":15,"software":true}"#).unwrap();
+        assert_eq!(
+            req.video,
+            VideoOptions {
+                quality: Quality::Detail,
+                fps: 15,
+                max_kbps: 1500,
+                software: true
+            }
+        );
+        assert!(req.direct_only && req.video.valid(req.media_version));
+        assert!(!req.video.valid(0));
+        assert!(VideoOptions::default().valid(0));
+        for options in [
+            VideoOptions {
+                fps: 60,
+                ..req.video
+            },
+            VideoOptions {
+                fps: 1,
+                ..req.video
+            },
+            VideoOptions {
+                max_kbps: 5000,
+                ..req.video
+            },
+            VideoOptions {
+                max_kbps: 1,
+                ..req.video
+            },
+        ] {
+            assert!(!options.valid(1));
+        }
+    }
+
+    #[test]
+    fn monitor_selection_is_a_distinct_explicit_right() {
+        let host = Host::new(vec![Default::default(); 2]);
+        host.automatic.store(true, Ordering::Release);
+        let mut req = request();
+        req.monitors = 3;
+        assert!(host.approval(0, &req).is_none());
+        assert!(matches!(host.state(), State::Connecting));
+        req.monitors = 2;
+        assert!(host.approval(0, &req).is_none());
+        let shown = host.state();
+        req.data.list = true;
+        assert!(host.approval(0, &req).is_none());
+        host.select(HWND::default(), shown, ALLOW);
+        assert!(host.approval(0, &req).is_none());
+        host.select(HWND::default(), host.state(), ALLOW);
+        assert!(host.approval(0, &req).is_some());
+    }
+
+    #[test]
+    fn audio_requires_its_own_interactive_consent_even_for_view() {
+        let host = Host::new(vec![Default::default()]);
+        host.automatic.store(true, Ordering::Release);
+        let mut req = request();
+        req.scope = Scope::View;
+        req.offer = Some("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=recvonly\r\na=rtpmap:102 H264/90000\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=recvonly\r\na=rtpmap:111 opus/48000/2\r\n".into());
+        assert!(host.approval(0, &req).is_none());
+        assert!(matches!(host.state(), State::Connecting));
+        req.audio = true;
+        assert!(host.approval(0, &req).is_none());
+        assert!(matches!(
+            host.state(),
+            State::Pending {
+                rights: ExtraRights { audio: true, .. },
+                ..
+            }
+        ));
+        host.select(HWND::default(), host.state(), ALLOW);
+        assert!(host.approval(0, &req).is_some());
+        assert!(matches!(
+            host.state(),
+            State::Sharing {
+                rights: ExtraRights { audio: true, .. },
+                automatic: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn data_always_needs_exact_local_consent() {
+        let host = Host::new(vec![Default::default()]);
+        host.automatic.store(true, Ordering::Release);
+        let mut req = request();
+        req.data.list = true;
+        assert!(host.approval(0, &req).is_none());
+        let stale = host.state();
+        req.data.read = true;
+        assert!(host.approval(0, &req).is_none());
+        host.select(HWND::default(), stale, ALLOW);
+        assert!(host.approval(0, &req).is_none());
+        host.select(HWND::default(), host.state(), ALLOW);
+        assert!(host.approval(0, &req).is_some());
+        assert!(matches!(
+            host.state(),
+            State::Sharing {
+                automatic: false,
+                ..
+            }
+        ));
+        host.stop_session();
+        req.scope = Scope::View;
+        assert!(host.approval(0, &req).is_none());
+        req.scope = Scope::Control;
+        req.data.list = false;
+        assert!(host.approval(0, &req).is_none());
+    }
+    #[test]
     fn automatic_access_is_off_by_default_and_revocation_stops_that_session() {
-        let host = Host::new(0);
+        let host = Host::new(vec![Default::default()]);
         let req = request();
         assert!(host.approval(0, &req).is_none());
         let pending = host.state();
@@ -610,7 +906,7 @@ mod tests {
 
     #[test]
     fn remote_request_cannot_start_during_local_policy_confirmation() {
-        let host = Host::new(0);
+        let host = Host::new(vec![Default::default()]);
         host.editing_policy.store(true, Ordering::Release);
         assert!(host.approval(0, &request()).is_none());
         assert!(matches!(host.state(), State::Connecting));
@@ -618,7 +914,7 @@ mod tests {
 
     #[test]
     fn pause_ends_sharing_and_rejects_stale_results() {
-        let host = Host::new(0);
+        let host = Host::new(vec![Default::default()]);
         let req = request();
         host.automatic.store(true, Ordering::Release);
         let stop = host.approval(0, &req).unwrap();
@@ -640,7 +936,7 @@ mod tests {
 
     #[test]
     fn reconnect_invalidates_the_pending_request_and_old_menu() {
-        let host = Host::new(0);
+        let host = Host::new(vec![Default::default()]);
         assert!(host.approval(0, &request()).is_none());
         let menu = host.state();
         host.control(RECONNECT);

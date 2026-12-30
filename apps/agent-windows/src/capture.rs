@@ -14,7 +14,18 @@ use windows::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+// The approval covers a fixed set of attached outputs. Never silently
+// substitute a different monitor at the same index after a topology change.
+#[derive(Clone, Copy, PartialEq, Default)]
+pub struct Monitor {
+    pub index: usize,
+    name: [u16; 32],
+    handle: usize,
+    rect: RECT,
+}
+
 struct Display {
+    monitor: Monitor,
     adapter: IDXGIAdapter1,
     output: IDXGIOutput,
     width: i32,
@@ -45,6 +56,12 @@ fn displays() -> Result<Vec<Display>> {
                 if desc.AttachedToDesktop.as_bool() {
                     let r = desc.DesktopCoordinates;
                     result.push(Display {
+                        monitor: Monitor {
+                            index: result.len(),
+                            name: desc.DeviceName,
+                            handle: desc.Monitor.0 as usize,
+                            rect: r,
+                        },
                         adapter: adapter.clone(),
                         output,
                         width: r.right - r.left,
@@ -57,6 +74,29 @@ fn displays() -> Result<Vec<Display>> {
         }
         Ok(result)
     }
+}
+
+pub fn monitors(first: usize) -> Result<Vec<Monitor>> {
+    let screens = displays()?;
+    let supported = |d: &Display| {
+        d.rotation == 1
+            && d.width > 0
+            && d.height > 0
+            && super::pixels::nv12_size(d.width as usize, d.height as usize).is_some()
+    };
+    let primary = screens
+        .get(first)
+        .filter(|d| supported(d))
+        .ok_or("selected display unavailable")?;
+    let mut selected = vec![primary.monitor];
+    selected.extend(
+        screens
+            .iter()
+            .filter(|d| d.monitor.index != first && supported(d))
+            .take(7)
+            .map(|d| d.monitor),
+    );
+    Ok(selected)
 }
 
 pub fn list() -> Result<()> {
@@ -96,6 +136,19 @@ impl DesktopCapture {
             .into_iter()
             .nth(index)
             .ok_or("display does not exist")?;
+        Self::open_display(display)
+    }
+
+    pub fn open_approved(approved: Monitor) -> Result<Self> {
+        let display = displays()?
+            .into_iter()
+            .nth(approved.index)
+            .filter(|d| d.monitor == approved && d.rotation == 1)
+            .ok_or("approved display changed")?;
+        Self::open_display(display)
+    }
+
+    fn open_display(display: Display) -> Result<Self> {
         // SAFETY: resources are created, used and dropped on this thread. DXGI
         // receives references valid for each call, and returns owned interfaces.
         unsafe {
@@ -248,8 +301,18 @@ impl DesktopCapture {
 }
 
 pub fn streaming_size(w: usize, h: usize) -> Result<(usize, usize)> {
+    scaled_size(w, h, 1280, 720)
+}
+pub fn scaled_size(
+    w: usize,
+    h: usize,
+    max_width: usize,
+    max_height: usize,
+) -> Result<(usize, usize)> {
     super::pixels::nv12_size(w, h).ok_or("unsupported capture dimensions")?;
-    let scale = (1280.0 / w as f64).min(720.0 / h as f64).min(1.0);
+    let scale = (max_width as f64 / w as f64)
+        .min(max_height as f64 / h as f64)
+        .min(1.0);
     let size = (
         ((w as f64 * scale) as usize) & !1,
         ((h as f64 * scale) as usize) & !1,

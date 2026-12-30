@@ -14,7 +14,9 @@ describe('desktop viewport', () => {
     expect(supportedKey('ControlLeft')).toBe(true)
     expect(supportedKey('F12')).toBe(true)
     expect(supportedKey('F13')).toBe(false)
-    expect(supportedKey('MetaLeft')).toBe(false)
+    expect(supportedKey('MetaLeft', 1)).toBe(false)
+    expect(supportedKey('MetaLeft', 2)).toBe(true)
+    expect(supportedKey('Fn')).toBe(false)
   })
 })
 

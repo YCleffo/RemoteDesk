@@ -10,7 +10,7 @@ const OFFLINE_DELAY: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Notice {
-    Approval(Scope),
+    Approval(Scope, bool),
     Sharing(Scope, bool),
     Offline,
     Revoked,
@@ -36,15 +36,18 @@ impl Notices {
             State::Pending {
                 id,
                 scope,
+                rights,
                 decision: None,
+                ..
             } if self.request.as_ref() != Some(id) => {
                 self.request = Some(id.clone());
-                Some(Notice::Approval(*scope))
+                Some(Notice::Approval(*scope, rights.any()))
             }
             State::Sharing {
                 scope,
                 automatic,
                 cancel,
+                ..
             } if self
                 .sharing
                 .as_ref()
@@ -73,11 +76,15 @@ impl Notices {
 impl Notice {
     fn text(self) -> (&'static str, NOTIFY_ICON_INFOTIP_FLAGS) {
         match self {
-            Self::Approval(Scope::View) => (
+            Self::Approval(_, true) => (
+                "Запрошено подключение с дополнительными правами. Проверьте разрешения в меню RemoteDesk перед подтверждением.",
+                NIIF_WARNING,
+            ),
+            Self::Approval(Scope::View, false) => (
                 "Запрошен просмотр экрана. Нажмите уведомление или откройте меню RemoteDesk, чтобы разрешить или отклонить запрос.",
                 NIIF_INFO,
             ),
-            Self::Approval(Scope::Control) => (
+            Self::Approval(Scope::Control, false) => (
                 "Запрошено управление компьютером. Нажмите уведомление или откройте меню RemoteDesk, чтобы разрешить или отклонить запрос.",
                 NIIF_INFO,
             ),
@@ -139,16 +146,18 @@ mod tests {
         let mut notices = Notices::default();
         let now = Instant::now();
         let pending = State::Pending {
+            rights: Default::default(),
             id: "first".into(),
             scope: Scope::Control,
             decision: None,
         };
         assert_eq!(
             notices.update(now, &pending),
-            Some(Notice::Approval(Scope::Control))
+            Some(Notice::Approval(Scope::Control, false))
         );
         assert_eq!(notices.update(now, &pending), None);
         let sharing = State::Sharing {
+            rights: Default::default(),
             scope: Scope::Control,
             cancel: Arc::new(AtomicBool::new(false)),
             automatic: true,

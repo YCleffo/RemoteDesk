@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useIdentityStore } from './identity'
+import { rights, rightNames } from './desktop-data'
 import { useStatusStore } from './store'
 import { parseView } from './viewer'
 import { isNativeShell } from './client-mode'
@@ -8,6 +9,9 @@ import NetworkProbe from './components/NetworkProbe.vue'
 import LocalDataTools from './components/LocalDataTools.vue'
 import DeviceProbe from './components/DeviceProbe.vue'
 import ViewerPanel from './components/ViewerPanel.vue'
+import ThemeSetting from './components/ThemeSetting.vue'
+import AppearanceSettings from './components/AppearanceSettings.vue'
+import ConnectionSettings from './components/ConnectionSettings.vue'
 import InstallAction from './components/InstallAction.vue'
 import IconButton from './components/IconButton.vue'
 import SolarIcon from './components/SolarIcon.vue'
@@ -22,6 +26,21 @@ const register = ref(false)
 const submitting = ref(false)
 const main = ref<HTMLElement | null>(null)
 const profile = ref<HTMLDialogElement | null>(null)
+const profileTitles = { account: 'Аккаунт', appearance: 'Оформление', connection: 'Подключение' }
+type ProfilePage = keyof typeof profileTitles
+const profilePage = ref<ProfilePage>('account')
+async function showProfile(next: ProfilePage = 'account') {
+  const previous = profilePage.value
+  profilePage.value = next
+  await nextTick()
+  const el = profile.value
+  if (!el) return
+  const opening = !el.open
+  if (opening) el.showModal()
+  el.scrollTop = 0
+  const back = next === 'account' && !opening ? el.querySelector<HTMLElement>('[data-settings="' + previous + '"]') : null
+  ;(back ?? el.querySelector<HTMLElement>('button[autofocus]'))?.focus({ preventScroll: true })
+}
 const now = ref(Date.now())
 const online = ref(navigator.onLine)
 function readLocalProof() {
@@ -176,18 +195,30 @@ function active(expiresAt: string) { return Date.parse(expiresAt) > now.value }
       <div class="header-tools">
         <span class="server-indicator" :title="apiLabel" role="status"><span class="dot" :class="{ready: apiAvailable}" aria-hidden="true"></span><span class="sr-only">{{ apiLabel }}</span></span>
         <IconButton icon="refresh" label="Обновить" :disabled="!online || store.busy || status.loading || revalidating" @click="refresh" />
-        <IconButton icon="profile" label="Открыть профиль" aria-haspopup="dialog" @click="profile?.showModal()" />
+        <IconButton icon="profile" label="Открыть профиль" aria-haspopup="dialog" @click="showProfile()" />
       </div>
     </header>
-    <dialog ref="profile" class="profile-dialog" aria-labelledby="profile-title" @click.self="profile?.close()">
+    <dialog ref="profile" class="profile-dialog" :data-profile="profilePage" aria-labelledby="profile-title" @close="profilePage = 'account'" @click.self="profile?.close()">
       <div class="profile-content">
-        <div class="toolbar"><h2 id="profile-title">Аккаунт</h2><IconButton icon="close" label="Закрыть профиль" autofocus @click="profile?.close()" /></div>
+        <div class="panel-heading">
+          <IconButton v-if="profilePage !== 'account'" icon="chevron" label="Назад в профиль" @click="showProfile()" />
+          <h2 id="profile-title">{{ profileTitles[profilePage] }}</h2>
+          <IconButton icon="close" label="Закрыть профиль" autofocus @click="profile?.close()" />
+        </div>
+        <AppearanceSettings v-if="profilePage === 'appearance'" />
+        <ConnectionSettings v-else-if="profilePage === 'connection'" />
+        <template v-else>
         <p class="account-label">{{ store.account?.email }}</p>
+        <div class="menu-list">
+          <button type="button" data-settings="appearance" @click="showProfile('appearance')"><SolarIcon name="settings" />Оформление</button>
+          <button type="button" data-settings="connection" @click="showProfile('connection')"><SolarIcon name="link" />Подключение</button>
+        </div>
         <div class="actions">
           <button type="button" :disabled="store.busy" @click="logout"><SolarIcon name="logout" />Выйти</button>
           <InstallAction v-if="!nativeShell" />
         </div>
         <p class="small-note"><a href="https://icon-sets.iconify.design/solar/" target="_blank" rel="noopener noreferrer">Иконки Solar — 480 Design</a> · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a></p>
+        </template>
       </div>
     </dialog>
     <main v-if="!workspaceVisible" id="main-content" ref="main" class="auth-main" tabindex="-1">
@@ -211,6 +242,7 @@ function active(expiresAt: string) { return Date.parse(expiresAt) > now.value }
           </div>
         </form>
       </section>
+      <ThemeSetting />
     </main>
     <div v-else class="shell-body">
       <main id="main-content" ref="main" class="content" tabindex="-1">
@@ -254,7 +286,11 @@ function active(expiresAt: string) { return Date.parse(expiresAt) > now.value }
             <section v-if="activeGrants.length" class="device-list" aria-label="Активные разрешения">
               <h2>Активные разрешения</h2>
               <article v-for="grant in activeGrants" :key="grant.id" class="device">
-                <div><strong>{{ deviceName(grant.deviceId) }}</strong><p>{{ grant.kind === 'diagnostic' ? 'Диагностика' : grant.scope === 'view' ? 'Просмотр' : 'Управление' }} · до {{ date(grant.expiresAt) }}</p></div>
+                <div><strong>{{ deviceName(grant.deviceId) }}</strong><p>{{ grant.kind === 'diagnostic' ? 'Диагностика' : grant.scope === 'view' ? 'Просмотр' : 'Управление' }} · до {{ date(grant.expiresAt) }}</p>
+                  <p v-if="grant.monitors">Доступно мониторов · {{ grant.monitors }}</p>
+                  <p v-if="grant.audio">Звук воспроизведения ПК</p>
+                  <p v-if="grant.data && rights.some(key => grant.data?.[key])">{{ rights.filter(key => grant.data?.[key]).map(key => rightNames[key]).join(' · ') }}</p>
+                </div>
                 <IconButton icon="shield" label="Отозвать разрешение" :disabled="store.busy" @click="store.revokeGrant(grant.id)" />
               </article>
             </section>

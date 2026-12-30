@@ -28,7 +28,7 @@ type exchange struct {
 type signalStore struct {
 	mu       sync.Mutex
 	items    map[string]exchange
-	presence map[string]time.Time
+	presence map[string]hostPresence
 }
 
 func (s *signalStore) purge() {

@@ -4,17 +4,21 @@ import { spawn, spawnSync } from 'node:child_process'
 import { mkdtemp, writeFile, readFile, rename, rm } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 
 if (process.platform !== 'win32') throw new Error('Windows is required')
-const browser = [
+const webview = process.argv.includes('--webview')
+const build = process.argv.includes('--packaged') ? 'x86_64-pc-windows-msvc/release' : process.argv.includes('--release') ? 'release' : 'debug'
+const browser = webview ? resolve('target',build,'remotedesk-native.exe') : [
   process.env.REMOTEDESK_TEST_BROWSER,
   join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
   join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe'),
 ].find(p => p && existsSync(p))
-if (!browser) throw new Error('Install Edge/Chrome or set REMOTEDESK_TEST_BROWSER')
+if (!browser || !existsSync(browser)) throw new Error(webview ? 'Build the native viewer first' : 'Install Edge/Chrome or set REMOTEDESK_TEST_BROWSER')
 const dir = await mkdtemp(join(tmpdir(), 'remotedesk-browser-peer-'))
-const videoMode = process.argv.includes('--video')
+const hardware = process.argv.includes('--hardware')
+const videoMode = webview || hardware || process.argv.includes('--video')
+const lateInput = videoMode && process.argv.includes('--late-input')
 const children = []
 let server
 let completed = false
@@ -28,7 +32,7 @@ let peer, dc, step = 'prepare', decoded = 0, packets = 0;
 try {
   peer = new RTCPeerConnection({iceServers: []});
   const videoMode = ${videoMode};
-  let opened, ack, video;
+  let opened, ack, video, keyboardVersion = 0;
   if (videoMode) {
     video = document.createElement('video');
     video.autoplay = true; video.muted = true; video.playsInline = true;
@@ -39,6 +43,7 @@ try {
     if (!codecs.length) throw new Error('H264 constrained baseline not supported');
     transceiver.setCodecPreferences(codecs);
     dc = peer.createDataChannel('desktop-input-v1', {ordered:true});
+    dc.onmessage = event => { if (event.data === '{"keyboard":2}') keyboardVersion = 2; };
     opened = new Promise(resolve => dc.onopen = resolve);
   } else {
     dc = peer.createDataChannel('diagnostic');
@@ -63,9 +68,11 @@ try {
   if (videoMode) {
     step = 'channel-open';
     await Promise.race([opened, new Promise((_,reject) => signal.addEventListener('abort',reject,{once:true}))]);
-    while (peer.connectionState !== 'connected' && !signal.aborted) await new Promise(resolve => setTimeout(resolve,25));
+    while ((peer.connectionState !== 'connected' || keyboardVersion !== 2) && !signal.aborted) await new Promise(resolve => setTimeout(resolve,25));
     signal.throwIfAborted();
     step = 'input';
+    // A user can open the keyboard well after the first six-second lease.
+    if (${lateInput}) await new Promise(resolve=>setTimeout(resolve,6500));
     // Release is idempotent. Re-send it until the test host is connected and has accepted the message.
     while (true) {
       dc.send(JSON.stringify({t:'release'}));
@@ -137,7 +144,7 @@ function stopProfile() {
   // Edge may launch a child browser and exit its initial process. Match only
   // the unique profile created for this invocation; never close user browsers.
   const cleanup = spawnSync('powershell.exe', ['-NoProfile','-NonInteractive','-Command',
-    "$p=$env:REMOTEDESK_OWNED_PROFILE; if(!$p){exit 1}; Get-CimInstance Win32_Process -Filter \"Name='msedge.exe' OR Name='chrome.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($p) } | ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }"
+    "$p=$env:REMOTEDESK_OWNED_PROFILE; if(!$p){exit 1}; Get-CimInstance Win32_Process -Filter \"Name='msedge.exe' OR Name='chrome.exe' OR Name='msedgewebview2.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($p) } | ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }"
   ], { env: {...process.env, REMOTEDESK_OWNED_PROFILE:join(dir,'profile')}, windowsHide:true, stdio:'ignore',timeout:10000 })
   if (cleanup.error || cleanup.status !== 0) throw new Error('Owned browser cleanup failed')
 }
@@ -152,7 +159,11 @@ try {
   server = createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store')
     try {
-      if (req.method === 'GET' && req.url === '/') {
+      if (webview && req.method === 'GET' && req.url === '/api/v1/status') {
+        res.setHeader('Content-Type','application/json')
+        res.end(JSON.stringify({service:'remotedesk',status:'ok',stage:'desktop',remoteAccess:true}));return
+      }
+      if (req.method === 'GET' && req.url === (webview ? '/?client=native':'/')) {
         res.setHeader('Content-Type','text/html; charset=utf-8'); res.end(page); return
       }
       if (req.method === 'POST' && req.url === '/offer' && !hasOffer) {
@@ -202,7 +213,7 @@ try {
   server.requestTimeout = 5000
   await new Promise((resolve,reject) => { server.once('error',reject); server.listen(0,'127.0.0.1',resolve) })
   const cargo = ownedProcess('cargo.exe',['test','-p','remotedesk-agent','--locked',videoMode ? 'browser_native_video' : 'browser_native_interop','--','--ignored'], {
-    ...process.env, REMOTEDESK_BROWSER_PEER_DIR:dir, CARGO_BUILD_JOBS:'2'
+    ...process.env, REMOTEDESK_BROWSER_PEER_DIR:dir, REMOTEDESK_FIXTURE_HARDWARE:hardware?'1':'0', CARGO_BUILD_JOBS:'2'
   })
   const cargoDone = exit(cargo)
   void cargoDone.catch(rejectResult)
@@ -214,18 +225,27 @@ try {
     await new Promise(resolve=>setTimeout(resolve,150))
   }
   const port = server.address().port
-  const chrome = spawn(browser, [
+  const origin='http://127.0.0.1:'+port
+  const chrome = webview ? spawn(browser, [], {windowsHide:true,stdio:'ignore',env:{
+    ...process.env,REMOTEDESK_ORIGIN:origin,WEBVIEW2_USER_DATA_FOLDER:join(dir,'profile')
+  }}) : spawn(browser, [
     '--headless=new','--disable-gpu','--disable-background-networking','--disable-extensions','--no-proxy-server',
     '--no-first-run','--no-default-browser-check','--disable-sync',
-    '--user-data-dir='+join(dir,'profile'), 'http://127.0.0.1:'+port+'/'
+    '--user-data-dir='+join(dir,'profile'), origin+'/'
   ], {windowsHide:true,stdio:'ignore'})
   children.push(chrome)
   chrome.once('error', rejectResult)
-  const deadline = setTimeout(()=>rejectResult(new Error('Browser/native diagnostic timed out')),30000)
+  let deadline
+  const bounded=new Promise((_,reject)=>{
+    deadline=setTimeout(()=>reject(new Error('Browser/native diagnostic timed out')),30000)
+  })
   try {
-    await result
-    assert.equal(await cargoDone,0,'Native peer must acknowledge and close')
-    console.log(videoMode ? 'BROWSER_NATIVE_H264_PASS (selected direct ICE pair; synthetic input parsed without injection)' : 'BROWSER_NATIVE_WEBRTC_PASS')
+    await Promise.race([bounded, Promise.all([
+      result, cargoDone.then(code=>assert.equal(code,0,'Native peer must acknowledge and close'))
+    ])])
+    if(lateInput) console.log('LATE_INPUT_PASS: keyboard v2 and release after first lease interval')
+    if(webview)console.log('WEBVIEW2_H264_PASS (Tauri, selected direct ICE pair, synthetic H.264 and release event)')
+    else console.log(hardware ? 'BROWSER_HARDWARE_H264_PASS (hardware MFT, synthetic frames, selected direct ICE pair)' : videoMode ? 'BROWSER_NATIVE_H264_PASS (selected direct ICE pair; synthetic input parsed without injection)' : 'BROWSER_NATIVE_WEBRTC_PASS')
   } finally { clearTimeout(deadline) }
 } finally {
   for (const child of children.reverse()) stopOwned(child)

@@ -6,6 +6,7 @@ export type DesktopStats = {
   rttMs?: number
   resolution?: { width: number; height: number }
   codec?: string
+  encoder?: 'hardware' | 'software'
   fps?: number
   bitrateBps?: number
   packetLossPercent?: number

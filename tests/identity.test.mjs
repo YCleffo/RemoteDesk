@@ -195,6 +195,68 @@ test('attended desktop signaling, lease and revocation use the existing identity
   assert.equal((await call('/agent/desktop/'+view.id,{method:'DELETE',...agent})).status,204)
   assert.equal((await call('/agent/desktop/'+view.id,{method:'DELETE',...agent})).status,204)
   assert.equal((await post('/desktop/'+view.id,{})).body.error,'desktop_denied')
+
+  const data={list:true,read:true,clipboard:true}
+  const files={...body,id:randomUUID(),data}
+  const filesURL='/desktop/'+files.id
+  assert.equal((await post('/desktop',files)).status,422)
+  assert.equal((await post('/desktop',{...view,id:randomUUID(),data})).status,400)
+  assert.equal((await post('/desktop',{...files,data:{write:true}})).status,400)
+  assert.equal((await post('/agent/desktop',{dataVersion:1},agent)).status,204)
+  assert.equal((await call('/devices',{cookie})).body.find(d=>d.id===host.id).dataVersion,1)
+  const status=(await call('/agent/me',agent)).body
+  assert.equal(status.online,true)
+  assert.equal(status.dataVersion,1)
+  assert.equal((await post('/desktop',files)).status,201)
+  assert.equal((await post('/desktop',{...files,data:{list:true}})).status,409)
+  assert.deepEqual((await post('/agent/desktop',{dataVersion:1},agent)).body.data,data)
+  assert.equal((await post('/agent'+filesURL,{answer:acceptedSDP},agent)).status,403)
+  assert.equal((await post('/agent'+filesURL,{answer:acceptedSDP,data:{...data,write:true}},agent)).status,403)
+  assert.equal((await post('/agent'+filesURL,{answer:acceptedSDP,data},notThisAgent)).status,404)
+  assert.deepEqual((await post('/agent'+filesURL,{answer:acceptedSDP,data},agent)).body.data,data)
+  assert.equal((await post(filesURL,{data})).status,400)
+  assert.deepEqual((await post(filesURL,{})).body.data,data)
+  assert.equal((await call('/grants/'+files.id,{method:'DELETE',cookie})).status,204)
+  assert.equal((await post('/agent'+filesURL,{connected:true},agent)).status,404)
+
+  const capabilities={dataVersion:1,mediaVersion:1,monitorCount:2}
+  const sound=sdp.slice(sdp.indexOf('m=video')).replace('m=video 9 UDP/TLS/RTP/SAVPF 102','m=audio 9 UDP/TLS/RTP/SAVPF 111')
+    .replace('a=mid:0','a=mid:1').replace('a=rtpmap:102 H264/90000','a=rtpmap:111 opus/48000/2')
+  const media = {...view,id:randomUUID(),offer:sdp+sound,audio:true,monitors:2,directOnly:true}
+  const mediaURL='/desktop/'+media.id
+  const playback=media.offer.replaceAll('a=recvonly','a=sendonly').replaceAll('a=setup:actpass','a=setup:active')
+  assert.equal((await post('/agent/desktop',{...capabilities,monitorCount:9},agent)).status,400)
+  assert.equal((await post('/agent/desktop',capabilities,agent)).status,204)
+  assert.equal((await call('/devices',{cookie})).body.find(d=>d.id===host.id).monitorCount,2)
+  assert.equal((await post('/desktop',{...media,audio:false})).status,400)
+  assert.equal((await post('/desktop',{...media,monitors:3})).status,422)
+  assert.equal((await post('/desktop',media)).status,201)
+  assert.equal((await post('/desktop',{...media,monitors:0})).status,409)
+  assert.equal((await post('/desktop',{...media,directOnly:false})).status,409)
+  const pending=(await post('/agent/desktop',capabilities,agent)).body
+  assert.equal(pending.directOnly,true)
+  assert.equal(pending.mediaVersion,1)
+  assert.equal(pending.audio,true)
+  assert.equal(pending.monitors,2)
+  assert.equal((await post('/agent'+mediaURL,{answer:playback,audio:true},agent)).status,403)
+  assert.equal((await post('/agent'+mediaURL,{answer:playback,audio:true,monitors:2},agent)).status,200)
+  assert.equal((await post('/agent'+mediaURL,{connected:true},agent)).status,200)
+  assert.equal((await post(mediaURL,{monitor:2})).status,403)
+  assert.equal((await post(mediaURL,{fps:120})).status,400)
+  assert.equal((await post(mediaURL,{maxKbps:65535})).status,400)
+  assert.equal((await post(mediaURL,{encoder:'hardware'})).status,400)
+  assert.equal((await post('/agent'+mediaURL,{fps:20},agent)).status,400)
+  assert.equal((await post(mediaURL,{monitor:1,quality:'economy',audioMuted:true,fps:24,maxKbps:750,software:true})).status,200)
+  const switched=(await post('/agent'+mediaURL,{connected:true},agent)).body
+  assert.equal(switched.monitor,1)
+  assert.equal(switched.quality,'economy')
+  assert.equal(switched.audioMuted,true)
+  assert.equal(switched.fps,24)
+  assert.equal(switched.maxKbps,750)
+  assert.equal(switched.software,true)
+  assert.equal((await post('/agent'+mediaURL,{connected:true,monitor:1,encoder:'software'},agent)).status,200)
+  assert.equal((await post(mediaURL,{monitor:1})).body.encoder,'software')
+  assert.equal((await call(mediaURL,{method:'DELETE',cookie})).status,204)
 })
 
 test('one row per installation, local browser lockout and owner-only cleanup', { timeout: 25000 }, async () => {

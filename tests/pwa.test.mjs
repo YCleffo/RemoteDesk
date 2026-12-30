@@ -68,3 +68,51 @@ test('manifest icons have their declared PNG dimensions',async()=>{
     assert.equal(data.readUInt32BE(16)+'x'+data.readUInt32BE(20),icon.sizes)
   }
 })
+
+test('appearance bootstrap validates accents and maintains text, button and focus contrast in both palettes', async () => {
+  const handlers = {}, css = {}, root = { dataset: {}, style: {setProperty:(name,value)=>{css[name]=value}} }
+  const meta = {}
+  const media = {matches:true,addEventListener:(name,fn)=>{handlers[name]=fn}}
+  const theme = await readFile(new URL('theme.js',new URL('../apps/web/public/', import.meta.url)),'utf8')
+  vm.runInNewContext(theme,{
+    matchMedia:()=>media,
+    document:{documentElement:root, querySelector:()=>meta},
+    localStorage:{getItem:()=>'{"density":"invalid","accent":"#ffaabb;url(0)"}',setItem(){}},
+    window:{addEventListener:(name,fn)=>{handlers[name]=fn}},
+  })
+  assert.equal(root.dataset.accent,'')
+  assert.equal(root.dataset.density,'normal')
+  const lum = rgb => {
+    const channels = rgb.slice(1).match(/../g).map(c=>parseInt(c,16)/255)
+    return channels.reduce((sum,n,i)=>sum+[0.2126,0.7152,0.0722][i]*(n<=0.04045?n/12.92:((n+0.055)/1.055)**2.4),0)
+  }
+  const ratio = (x,y) => {
+    const higher = Math.max(lum(x),lum(y)), lower = Math.min(lum(x),lum(y))
+    return (higher+0.05)/(lower+0.05)
+  }
+  for (const dark of [true,false]) {
+    media.matches=dark
+    handlers.change()
+    assert.equal(root.dataset.palette,dark?'dark':'light')
+    const levels=['00','33','66','99','cc','ff']
+    for (const r of levels) for (const g of levels) for (const b of levels) {
+      const accent='#'+r+g+b
+      handlers['remotedesk-appearance']({detail:{density:'compact',accent}})
+      assert.equal(root.dataset.accent,accent)
+      assert.equal(root.dataset.density,'compact')
+      for (const surface of [css['--highlight'],...(dark?['#141c29','#29364b']:['#ffffff','#e4ebfc'])]) {
+        assert.ok(ratio(css['--accent'],surface)>=4.5,accent+' text contrast on '+surface)
+        for (const fill of [css['--accent-fill'],css['--accent-hover']]) {
+          assert.ok(ratio(fill,surface)>=3,accent+' control contrast on '+surface)
+          assert.ok(ratio(fill,css['--accent-on'])>=4.5,accent+' button text on '+fill)
+        }
+      }
+    }
+  }
+  handlers.storage({key:'remotedesk.appearance',newValue:'{"accent":"#FACE01","density":"roomy"}'})
+  assert.equal(root.dataset.accent,'#face01')
+  assert.equal(root.dataset.density,'roomy')
+  handlers.storage({key:null,newValue:null})
+  assert.equal(root.dataset.accent,'')
+  assert.equal(root.dataset.density,'normal')
+})

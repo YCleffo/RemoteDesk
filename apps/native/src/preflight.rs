@@ -1,4 +1,4 @@
-//! A bounded unauthenticated readiness check against the fixed local dev origin.
+//! Bounded unauthenticated readiness check against the selected web origin.
 //! This is not server authentication and grants no native permissions.
 use serde::Deserialize;
 use std::time::Duration;
@@ -23,30 +23,40 @@ impl Status {
     }
 }
 
-pub fn check() -> Result<(), &'static str> {
+pub fn check(entry: &url::Url) -> Result<(), &'static str> {
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
         .timeout_global(Some(Duration::from_secs(3)))
         .build()
         .into();
     let mut response = agent
-        .get("http://127.0.0.1:5173/api/v1/status")
+        .get(format!(
+            "{}/api/v1/status",
+            entry.origin().ascii_serialization()
+        ))
         .header("Accept", "application/json")
         .header("Cache-Control", "no-store")
         .call()
-        .map_err(|_| "local API unavailable")?;
+        .map_err(|_| "RemoteDesk API unavailable")?;
     if response.status().as_u16() != 200 {
-        return Err("local API unavailable");
+        return Err("RemoteDesk API unavailable");
     }
     let status: Status = response
         .body_mut()
         .with_config()
         .limit(4096)
         .read_json()
-        .map_err(|_| "invalid local API status")?;
+        .map_err(|_| "invalid RemoteDesk API status")?;
     if !status.allowed() {
-        return Err("unexpected local API status");
+        return Err("unexpected RemoteDesk API status");
     }
     Ok(())
 }

@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict'
+import { checkThemes, checkControls, checkSettings, checkButtonLayout } from './viewer-controls.mjs'
+import { buildContract, openExchange } from './exchange-browser.mjs'
+import { localHTTPS } from './local-origin.mjs'
+import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -17,10 +21,13 @@ const dist=resolve(process.env.REMOTEDESK_WEB_DIST ?? 'apps/web/dist')
 assert.ok(existsSync(join(dist,'index.html')), 'Build web first')
 const dir=await mkdtemp(join(tmpdir(),'remotedesk-pwa-test-'))
 const profile=join(dir,'profile')
+// Include the boundaries where the toolbar, form and touch targets change.
+// Leave the narrow profile case at 320px for the next session checks.
+const layoutWidths=[1280,1021,761,651,501,390,360,280,320]
 const baselinePath='/_fixture_baseline/'
-const csp="default-src 'self'; media-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+const csp="default-src 'self'; media-src 'self' blob:; img-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 const mime={'.html':'text/html; charset=utf-8','.js':'text/javascript','.css':'text/css','.json':'application/json','.webmanifest':'application/manifest+json','.png':'image/png'}
-let server,child,socket
+let server,child,socket,exchange
 let authenticated=false, mutations=0
 let loginCount=0, logoutCount=0, prematurePrivateReads=0, bootCheckStarted=false, releaseBootCheck
 const bootCheck = new Promise(resolve => { releaseBootCheck=resolve })
@@ -68,7 +75,8 @@ async function cacheSnapshot(){
     return [name, requests.map(request => request.method + ' ' + request.url).sort()]
   })))()`)
 }
-try {
+async function startFixture() {
+  if(process.argv.includes('--exchange'))buildContract(dir)
   server=createServer(async(req,res)=>{
     try{
       const path=new URL(req.url,'http://127.0.0.1').pathname
@@ -119,7 +127,8 @@ try {
         mutations++
         assert.equal(req.headers['x-remotedesk-request'],'1')
         desktopRequest=await readJSON(req)
-        res.writeHead(201,{'Content-Type':'application/json'}); return res.end(JSON.stringify({id:desktopRequest.id}))
+        if(exchange) exchange.prepare(desktopRequest)
+        res.writeHead(201,{'Content-Type':'application/json'}); return res.end(JSON.stringify({id:desktopRequest.id,directOnly:desktopRequest.directOnly,data:desktopRequest.data,audio:desktopRequest.audio,monitors:desktopRequest.monitors}))
       }
       if (desktopRequest && path === '/api/v1/desktop/'+desktopRequest.id+'/ice' && req.method==='GET') {
         res.writeHead(200,{'Content-Type':'application/json'}); return res.end('{"iceServers":[]}')
@@ -129,17 +138,19 @@ try {
         assert.equal(req.headers['x-remotedesk-request'],'1')
         if(req.method==='DELETE') {desktopEnded=true;res.writeHead(204);return res.end()}
         if(req.method==='POST'){
-          desktopUpdates++; req.resume()
+          desktopUpdates++
+          if(exchange) return await exchange.snapshot(await readJSON(req),res)
+          req.resume()
           if(desktopPhase==='revoked') {res.writeHead(404,{'Content-Type':'application/json'});return res.end('{"error":"desktop_ended"}')}
           const connected=desktopPhase==='active' ? {answer:'synthetic-answer',leaseMs:6000} : {}
-          res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({id:desktopRequest.id,scope:desktopRequest.scope,phase:desktopPhase,...connected}))
+          res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({id:desktopRequest.id,directOnly:desktopRequest.directOnly,scope:desktopRequest.scope,phase:desktopPhase,...connected}))
         }
       }
       if(path.startsWith('/api/') && req.method!=='GET') { mutations++; res.writeHead(405); return res.end() }
       if(authenticated && ['/api/v1/auth/me','/api/v1/devices','/api/v1/grants'].includes(path)){
         res.setHeader('Content-Type','application/json')
         const data = path.endsWith('/me') ? account : path.endsWith('/devices') ? [
-          {id:'synthetic-active',name:'Fixture PC',createdAt:'2026-01-01T00:00:00Z',revoked:false},
+          {id:'synthetic-active',name:'Fixture PC',createdAt:'2026-01-01T00:00:00Z',revoked:false,dataVersion:1,mediaVersion:1,monitorCount:2},
           {id:'synthetic-local',name:'This PC',createdAt:'2026-01-01T00:00:00Z',revoked:false,local:markedLocal},
           ...(!revokedDeleted ? [{id:'synthetic-revoked',name:'Revoked PC',createdAt:'2026-01-01T00:00:00Z',revoked:true}] : [])
         ] : historyHidden ? [] : [{id:'old-session',deviceId:'synthetic-active',scope:'view',active:false,expiresAt:'2026-01-01T00:00:00Z'}]
@@ -150,7 +161,7 @@ try {
         res.writeHead(401,{'Content-Type':'application/json'})
         return res.end('{"error":"unauthenticated"}')
       }
-      if(req.method!=='GET'||(!['/','/sw.js','/manifest.webmanifest'].includes(path)&&!/^\/(assets|icons)\/[A-Za-z0-9._-]+$/.test(path))){res.writeHead(404);return res.end()}
+      if(req.method!=='GET'||(!['/','/theme.js','/sw.js','/manifest.webmanifest'].includes(path)&&!/^\/(assets|icons)\/[A-Za-z0-9._-]+$/.test(path))){res.writeHead(404);return res.end()}
       const file=join(dist,path==='/'?'index.html':path.slice(1))
       const bytes=await readFile(file)
       res.setHeader('Content-Security-Policy',csp)
@@ -160,8 +171,10 @@ try {
   })
   server.requestTimeout=5000
   await new Promise((ok,no)=>{server.once('error',no);server.listen(0,'127.0.0.1',ok)})
-  const url='http://127.0.0.1:'+server.address().port
-  child=spawn(browser,['--headless=new','--disable-gpu','--disable-background-networking','--disable-extensions','--disable-sync','--no-first-run','--no-default-browser-check','--no-proxy-server','--remote-debugging-port=0','--user-data-dir='+profile,url+baselinePath],{windowsHide:true,stdio:'ignore'})
+  return 'http://127.0.0.1:'+server.address().port
+}
+async function launch(url, entry) {
+  child=spawn(browser,['--headless=new','--disable-gpu','--disable-background-networking','--disable-extensions','--disable-sync','--no-first-run','--no-default-browser-check','--no-proxy-server','--remote-debugging-port=0','--user-data-dir='+profile,url+entry],{windowsHide:true,stdio:'ignore'})
   let launchError
   child.once('error',e=>{launchError=e})
   const port=await until(async()=>{
@@ -181,6 +194,41 @@ try {
     const msg=JSON.parse(e.data)
     if(pending.has(msg.id)){const fn=pending.get(msg.id);pending.delete(msg.id);fn(msg)}
   })
+}
+
+async function checkLAN(url){
+  await until(()=>evaluate("isSecureContext && document.readyState==='complete' && document.querySelector('.auth-panel button[type=submit]')?.disabled===false"))
+  assert.equal(await evaluate('location.origin'),url)
+  assert.ok(await evaluate("!document.querySelector('.device-list,.viewer-panel') && !!window.RTCPeerConnection"))
+  await until(()=>evaluate("navigator.serviceWorker.controller?.state === 'activated'"))
+  const checks = await evaluate(`(async()=>{
+    const get=path=>fetch(path,{method:'GET',credentials:'omit',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(3000)})
+    const status=await (await get('/api/v1/status')).json()
+    const devices=await get('/api/v1/devices')
+    return [status.service,status.stage,status.remoteAccess,devices.status]
+  })()`)
+  assert.deepEqual(checks,['remotedesk','desktop',true,401])
+  const digest=bytes=>createHash('sha256').update(bytes).digest('hex')
+  const html=await readFile(join(dist,'index.html'),'utf8')
+  const paths=['/index.html','/theme.js','/sw.js',...Array.from(html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g),m=>m[1])]
+  assert.ok(paths.length>=5)
+  for(const path of paths) {
+    const remote=await evaluate(`(async()=>{
+      const response=await fetch(${JSON.stringify(path)},{cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(3000)})
+      if(!response.ok)return null
+      const hash=await crypto.subtle.digest('SHA-256',await response.arrayBuffer())
+      return Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('')
+    })()`)
+    assert.equal(remote,digest(await readFile(join(dist,path))),'Local release mismatch '+path)
+  }
+  for (const width of [1280,390,320]) {
+    await cdp('Emulation.setDeviceMetricsOverride',{width,height:800,deviceScaleFactor:1,mobile:false})
+    await checkButtonLayout(evaluate)
+  }
+  console.log('LAN_BROWSER_PASS: trusted HTTPS, matching release assets, worker, WebRTC, desktop API and anonymous denial')
+}
+
+async function checkFixture(url) {
   // Run a worker that never caches, in a separate scope on the same origin, before loading RemoteDesk.
   // A local browser/filter may add storage when it sees a worker, not on a plain HTML page.
   await until(()=>evaluate("document.readyState === 'complete' && document.title === 'Browser fixture baseline'"))
@@ -199,7 +247,8 @@ try {
   const appWorker="navigator.serviceWorker.controller?.state === 'activated' && navigator.serviceWorker.controller.scriptURL === location.origin + '/sw.js'"
   await until(()=>evaluate(appWorker))
   assert.deepEqual(await cacheSnapshot(),baseline,'RemoteDesk must not create or change cache entries on startup')
-  for(const width of [1280,390,320]){
+  await checkThemes({evaluate,cdp,until})
+  for(const width of layoutWidths){
     await cdp('Emulation.setDeviceMetricsOverride',{width,height:800,deviceScaleFactor:1,mobile:false})
     const controlHeight=width > 760 ? 36 : 44
     const login=await evaluate(`(() => {
@@ -209,10 +258,12 @@ try {
       return {width:card.width,height:card.height,centered:Math.abs(card.left-(document.documentElement.clientWidth-card.right))<0.5,fields,sideBySide:rows[0]===rows[1]};
     })()`)
     assert.ok(login.centered && login.width <= 408 && login.height <= (width > 760 ? 295 : 340),'Compact auth card at '+width+': '+JSON.stringify(login))
+    await checkButtonLayout(evaluate)
     assert.equal(login.fields.length,4)
     assert.ok(login.fields.every(h=>h===controlHeight),'Mismatched login heights at '+width+': '+login.fields)
-    assert.equal(login.sideBySide,width>360,'Auth action layout at '+width)
+    assert.equal(login.sideBySide,true,'Use a single row when both auth labels fit at '+width)
     await evaluate("document.querySelector('.auth-actions button[type=button]').click()")
+    await checkButtonLayout(evaluate)
     assert.equal(await evaluate("document.querySelector('.auth-panel input[type=password]').minLength"),12)
     assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'),true,'Registration overflow at '+width)
     await evaluate("document.querySelector('.auth-actions button[type=button]').click()")
@@ -247,7 +298,7 @@ try {
   assert.equal(await evaluate("document.activeElement?.tagName === 'SELECT' && getComputedStyle(document.activeElement).outlineStyle === 'solid'"),true,'Keyboard controls still need a visible focus ring')
   console.log('AUTH_GATE_PASS: checking session, protected links, failed login, and authenticated destination')
 
-  for(const width of [1280,390,320]){
+  for(const width of layoutWidths){
     await cdp('Emulation.setDeviceMetricsOverride',{width,height:800,deviceScaleFactor:1,mobile:false})
     const controlHeight=width > 760 ? 36 : 44
     assert.ok(await evaluate(`[...document.querySelectorAll('.navigation a,.header-tools button')].every(e=>e.getBoundingClientRect().height===${controlHeight})`),'Mismatched navigation heights at '+width)
@@ -256,7 +307,8 @@ try {
     assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'),true,'Viewer overflow at '+width)
     assert.equal(await evaluate("!document.querySelector('.viewer-surface,.viewer-panel video')"),true,'Ready viewer should not render an idle player')
     assert.equal(await evaluate("[...document.querySelectorAll('.viewer-fields select')].every(e=>getComputedStyle(e).appearance==='none' && e.nextElementSibling?.querySelector('svg'))"),true,'Select arrows must use the Solar SVG')
-    assert.equal(await evaluate("document.querySelectorAll('.viewer-panel button').length===1 && !!document.querySelector('.viewer-actions .primary')"),true,'Idle viewer should only offer the connect button')
+    assert.equal(await evaluate("document.querySelectorAll('.viewer-panel button').length===2 && !!document.querySelector('.viewer-actions .primary') && !!document.querySelector('.viewer-menu-trigger')"),true,'Idle viewer should offer connection and its menu')
+    await checkButtonLayout(evaluate)
     await evaluate("location.hash='#diagnostics'")
     await until(()=>evaluate("document.querySelector('h1')?.textContent==='Диагностика'"))
     assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'),true,'Diagnostics overflow at '+width)
@@ -268,18 +320,23 @@ try {
     await evaluate("document.querySelectorAll('.content > details.workspace-row').forEach(e=>e.open=true)")
     assert.ok(await evaluate(`[...document.querySelectorAll('.content button,.content select,.data-tool input')].every(e=>e.getBoundingClientRect().height===${controlHeight})`),'Mismatched diagnostic control heights at '+width)
     assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'),true,'Expanded diagnostics overflow at '+width)
+    await checkButtonLayout(evaluate)
     await evaluate("location.hash='#devices'")
     await until(()=>evaluate("!!document.querySelector('#devices-title')"))
     assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'),true,'Devices overflow at '+width)
+    await checkButtonLayout(evaluate)
     assert.equal(await evaluate("document.querySelector('h1').classList.contains('sr-only')"),true)
     assert.equal(await evaluate("document.querySelectorAll('button[aria-label=\"Обновить\"]').length===1 && !!document.querySelector('.app-header button[aria-label=\"Обновить\"]')"),true)
   }
-  console.log('PWA_LAYOUT_PASS: compact login and viewer, uniform 36/44 px controls, layouts at 1280/390/320 CSS px')
+  console.log('PWA_LAYOUT_PASS: compact login and viewer, 36/44 px controls, 280–1280 CSS px including layout breakpoints')
+  await checkSettings({evaluate,cdp})
   // The same synthetic session is restored across reload; no real account, grant or media.
   await cdp('Page.navigate',{url:url+'/#devices'})
   await cdp('Page.reload',{ignoreCache:false})
   await until(()=>evaluate("!!document.querySelector('button[aria-label=\"Открыть рабочий стол\"]')"))
+  assert.equal(await evaluate("document.documentElement.dataset.palette"),'dark','Stored choice must survive navigation')
   assert.equal(await evaluate("document.activeElement?.tagName !== 'MAIN' && getComputedStyle(document.querySelector('main')).outlineStyle==='none'"),true,'Reload must not show a page-level focus ring')
+  await checkSettings({evaluate,cdp,afterReload:true})
   await evaluate("document.querySelector('button[aria-label=\"Открыть рабочий стол\"]').click()")
   await until(()=>evaluate("document.querySelector('.viewer-device select')?.value==='synthetic-active'"))
   assert.equal(await evaluate("Array.from(document.querySelectorAll('.viewer-device option')).some(o=>o.value==='synthetic-revoked')"),false)
@@ -289,9 +346,25 @@ try {
   await until(()=>evaluate("!document.querySelector('.viewer-actions .primary').disabled"))
   assert.equal(await evaluate("!document.querySelector('.viewer-surface,.viewer-panel video')"),true)
   assert.equal(await evaluate("document.querySelector('h1').textContent"),'Просмотр')
-  assert.equal(await evaluate("document.querySelector('.viewer-advanced').open"),false)
-  await evaluate("document.querySelector('.viewer-advanced').open=true")
-  assert.ok(await evaluate("[...document.querySelectorAll('.viewer-fields select,.viewer-actions button,.viewer-advanced .check-option')].every(e=>e.getBoundingClientRect().height===44)"),'Mismatched viewer action heights')
+  const menu=async()=>{
+    await evaluate("document.querySelector('.viewer-menu-trigger').click()")
+    await until(()=>evaluate("!!document.querySelector('.viewer-dialog:modal')"))
+  }
+  const escape=async()=>{
+    for(const type of ['keyDown','keyUp']) await cdp('Input.dispatchKeyEvent',{type,key:'Escape',code:'Escape',windowsVirtualKeyCode:27})
+    await until(()=>evaluate("!document.querySelector('.viewer-dialog')"))
+    assert.equal(await evaluate("document.activeElement === document.querySelector('.viewer-menu-trigger')"),true)
+  }
+  const singleMenu=async()=>{
+    assert.deepEqual(await evaluate("[...document.querySelectorAll('.viewer-session button')].filter(e=>e.getClientRects().length).map(e=>e.textContent.trim())"),['Меню'])
+  }
+  assert.equal(await evaluate("!!document.querySelector('.viewer-dialog')"),false)
+  await menu()
+  assert.equal(await evaluate("document.activeElement.getAttribute('aria-label')"),'Закрыть панель')
+  assert.ok(await evaluate("[...document.querySelectorAll('.viewer-fields select,.viewer-actions button,.viewer-dialog .check-option')].every(e=>e.getBoundingClientRect().height===44)"),'Mismatched viewer action heights')
+  await checkButtonLayout(evaluate)
+  assert.equal(await evaluate("document.querySelector('.viewer-dialog input[type=checkbox]').checked"),false)
+  await escape()
   assert.equal(mutations,0,'Viewer navigation must not create grants')
   await evaluate("document.querySelector('.viewer-device .primary').click()")
   await until(()=>desktopUpdates>0)
@@ -305,6 +378,8 @@ try {
     return r.left===0 && r.top===0 && r.width===innerWidth && r.height===innerHeight &&
       document.querySelector('.navigation').getClientRects().length===0
   })()`),true,'Session must take over the viewport even when fullscreen is unavailable')
+  await singleMenu()
+  await menu()
   await evaluate("document.querySelector('button[aria-label=\"Завершить сеанс\"]').click()")
   await until(()=>desktopEnded)
   assert.equal(await evaluate("!!document.querySelector('.viewer-panel video')"),false)
@@ -313,9 +388,16 @@ try {
   // A fake peer supplies known stats only for this UI check, after the real browser offer test.
   desktopPhase='active'; desktopEnded=false
   await until(()=>evaluate("document.querySelector('.viewer-device .primary')?.disabled === false"))
-  await evaluate(`(() => { window.RTCPeerConnection = class {
+  await evaluate(`(() => { window.originalPeer=window.RTCPeerConnection; window.RTCPeerConnection = class {
     constructor() { this.connectionState='new'; this.remoteDescription=null }
     addTransceiver() { return {setCodecPreferences(){}} }
+    createDataChannel(label) {
+      if(label!=='desktop-input-v1')throw Error('Unexpected channel')
+      const sent=window.fixtureInput=[]
+      const channel={readyState:'open',bufferedAmount:0,send(data){sent.push(JSON.parse(data))},close(){this.readyState='closed'}}
+      queueMicrotask(()=>{channel.onopen();channel.onmessage({data:'{"keyboard":2}'})})
+      return channel
+    }
     createOffer() { return Promise.resolve({type:'offer',sdp:'synthetic-offer'}) }
     setConfiguration() {}
     setLocalDescription() { return Promise.resolve() }
@@ -340,14 +422,18 @@ try {
     }
   }; return true })()`)
   await evaluate("document.querySelector('.viewer-device .primary').click()")
-  await until(()=>evaluate("!!document.querySelector('button[aria-label=\"Сохранить снимок рабочего стола\"]')"))
-  assert.equal(await evaluate("!!document.querySelector('.remote-text-form')"),false,'View only cannot show input controls')
+  await until(()=>evaluate("!!document.querySelector('.remote-pointer')"))
+  await singleMenu()
+  await menu()
+  assert.equal(await evaluate("!!document.querySelector('[data-page=keyboard],[data-page=pointer],.keyboard-text')"),false,'View only cannot show input controls')
+  await escape()
   await cdp('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:2})
   await cdp('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:120,y:380,id:1},{x:200,y:420,id:2}]})
   await cdp('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:40,y:320,id:1},{x:280,y:480,id:2}]})
   await cdp('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]})
   assert.ok(await evaluate("document.querySelector('.remote-screen video').getBoundingClientRect().width > innerWidth * 2"),'Pinch must scale the video instead of the page')
   await cdp('Emulation.setTouchEmulationEnabled',{enabled:false})
+  await menu()
   await evaluate(`(() => {
     const original=URL.createObjectURL, click=HTMLAnchorElement.prototype.click
     URL.createObjectURL=function(blob) { window.fixtureSnapshot={type:blob.type,size:blob.size}; return original.call(URL,blob) }
@@ -355,9 +441,9 @@ try {
     document.querySelector('button[aria-label="Сохранить снимок рабочего стола"]').click()
   })()`)
   await until(()=>evaluate("window.fixtureSnapshot?.type==='image/png' && window.fixtureSnapshot.size>100 && window.fixtureSnapshot.download==='remotedesk.png'"))
+  await evaluate("document.querySelector('[data-page=stats]').click()")
   await until(()=>evaluate("document.querySelector('.viewer-stats dl')?.textContent.includes('24 мс')"))
-  await evaluate("document.querySelector('.viewer-stats summary').click()")
-  assert.equal(await evaluate("document.querySelector('.viewer-stats').open"),true)
+  assert.equal(await evaluate("!!document.querySelector('.viewer-dialog:modal .viewer-stats')"),true)
   assert.equal(await evaluate("document.querySelector('.viewer-stats dl').textContent.includes('МаршрутTURN')"),true)
   assert.equal(await evaluate("document.querySelector('.viewer-stats dl').textContent.includes('Браузер до TURNTLS')"),true)
   assert.equal(await evaluate("document.querySelector('.viewer-stats dl').textContent.includes('1280 × 720')"),true)
@@ -368,6 +454,18 @@ try {
   await until(()=>evaluate("!document.querySelector('.viewer-stats')"))
   console.log('VIEWER_STATS_PASS: 320 CSS px, synthetic selected ICE route/RTT/size, clears on simulated revocation')
 
+  desktopPhase='active'; desktopEnded=false
+  await checkControls({evaluate,cdp,until,menu,escape,singleMenu})
+  assert.equal(desktopRequest.scope,'control')
+  await until(()=>desktopEnded)
+  if(process.argv.includes('--exchange')) {
+    exchange=await openExchange({dir,until,cdp,evaluate,menu,escape,singleMenu})
+    desktopEnded=false
+    await exchange.run()
+    await until(()=>desktopEnded)
+    await exchange.stop()
+    exchange=undefined
+  }
   await evaluate(`location.hash=${JSON.stringify('#devices?local='+localProof)}`)
   await until(()=>evaluate("!!document.querySelector('#devices-title')"))
   await until(()=>evaluate("document.querySelector('.local-device')?.textContent.includes('Этот компьютер')"))
@@ -394,8 +492,20 @@ try {
   assert.equal(logoutCount,1)
   assert.equal(await evaluate(workspaceHidden),true,'Logout must remove the private workspace')
   await evaluate("location.hash='#diagnostics'")
+  await cdp('Page.enable')
+  const storageOverride=await cdp('Page.addScriptToEvaluateOnNewDocument',{source:`
+    Object.defineProperty(window,'localStorage',{configurable:true,get(){throw new DOMException('denied','SecurityError')}})
+    document.addEventListener('DOMContentLoaded',()=>{window.fixtureInitialPalette=document.documentElement.dataset.palette})
+  `})
+  await cdp('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:'dark'},{name:'display-mode',value:'standalone'}]})
   await cdp('Page.reload',{ignoreCache:false})
-  await until(()=>evaluate("document.querySelector('.auth-panel button[type=submit]')?.disabled===false"))
+  await until(()=>evaluate("document.readyState==='complete' && document.querySelector('.auth-panel button[type=submit]')?.disabled===false && window.fixtureInitialPalette"))
+  assert.deepEqual(await evaluate("[window.fixtureInitialPalette,document.documentElement.dataset.theme,matchMedia('(prefers-color-scheme: dark)').matches]"),['dark','system',true])
+  await checkThemes({evaluate,cdp,until})
+  await evaluate("window.dispatchEvent(new CustomEvent('remotedesk-appearance',{detail:{accent:'#abcdef',density:'roomy'}}))")
+  assert.deepEqual(await evaluate("[document.documentElement.dataset.storage,document.documentElement.dataset.density,document.documentElement.dataset.accent]"),['temporary','roomy','#abcdef'])
+  await cdp('Page.removeScriptToEvaluateOnNewDocument',{identifier:storageOverride.identifier})
+  console.log('THEME_STORAGE_PASS: standalone display emulation, storage denial, system change and explicit override')
   assert.equal(await evaluate(workspaceHidden),true)
   await until(()=>evaluate(appWorker))
 
@@ -404,11 +514,25 @@ try {
   server=undefined
   await cdp('Page.navigate',{url:url+'/'})
   await until(()=>evaluate("document.querySelector('h1')?.textContent==='Нет подключения'"))
-  assert.equal(await evaluate("!!document.querySelector('form')"),false)
+  assert.equal(await evaluate("!!document.querySelector('form,script')"),false)
+  for(const value of ['light','dark']){
+    await cdp('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value}]})
+    await until(async()=>await evaluate('getComputedStyle(document.documentElement).colorScheme')===value)
+  }
   assert.deepEqual(await cacheSnapshot(),baseline,'RemoteDesk must not create or change cache entries, including offline')
-  console.log('PWA_BROWSER_PASS: 1280/390/320 CSS px, anonymous routes, unchanged Cache Storage, offline fallback')
+  console.log('PWA_BROWSER_PASS: 280–1280 CSS px, anonymous routes, unchanged Cache Storage, offline fallback')
+}
+
+try {
+  const lan=process.argv.includes('--lan')
+  if(lan && process.argv.includes('--exchange'))throw Error('LAN checks are anonymous and read-only')
+  const url=lan?localHTTPS():await startFixture()
+  await launch(url,lan?'/#devices':baselinePath)
+  if(lan)await checkLAN(url)
+  else await checkFixture(url)
 }finally{
   releaseBootCheck()
+  exchange?.abort()
   socket?.close()
   if(child?.pid)spawnSync('taskkill.exe',['/PID',String(child.pid),'/T','/F'],{windowsHide:true,stdio:'ignore',timeout:5000})
   // Chromium may outlive its launcher; match only this invocation's profile.

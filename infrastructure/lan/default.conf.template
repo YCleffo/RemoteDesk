@@ -9,20 +9,31 @@ server {
     if ($request_origin != "${REMOTEDESK_HTTPS_ORIGIN}") { return 421; }
 
     root /usr/share/nginx/html;
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    set $api http://server:8080;
     add_header X-Content-Type-Options nosniff always;
     add_header Referrer-Policy no-referrer always;
     add_header X-Frame-Options DENY always;
-    add_header Content-Security-Policy "default-src 'self'; media-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" always;
+    add_header Content-Security-Policy "default-src 'self'; media-src 'self' blob:; img-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" always;
     add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
 
     location /api/ {
         client_max_body_size 8k;
-        proxy_pass http://server:8080;
+        proxy_pass $api;
+        # The API already sends its own restrictive content policy. Preserve
+        # that policy and avoid duplicating the common response headers.
+        proxy_hide_header X-Content-Type-Options;
+        proxy_hide_header Referrer-Policy;
+        proxy_hide_header X-Frame-Options;
+        proxy_hide_header Permissions-Policy;
         proxy_set_header Host 127.0.0.1:8080;
         proxy_set_header X-Forwarded-Host "";
         proxy_set_header X-Forwarded-For "";
         proxy_connect_timeout 3s;
         proxy_read_timeout 15s;
     }
-    location / { try_files $uri $uri/ =404; }
+    location / {
+        expires -1;
+        try_files $uri $uri/ =404;
+    }
 }

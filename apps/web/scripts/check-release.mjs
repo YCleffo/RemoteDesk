@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readdir, readFile, lstat } from 'node:fs/promises'
 import { join, relative, resolve } from 'node:path'
 
-const root=resolve('dist')
+const root=resolve(process.env.REMOTEDESK_WEB_DIST ?? 'dist')
 const files=[]
 async function walk(dir){
   for(const entry of await readdir(dir,{withFileTypes:true})){
@@ -17,7 +17,7 @@ async function walk(dir){
   }
 }
 await walk(root)
-const fixed=['index.html','manifest.webmanifest','sw.js','icons/icon-192.png','icons/icon-512.png']
+const fixed=['index.html','theme.js','manifest.webmanifest','sw.js','icons/icon-192.png','icons/icon-512.png']
 for(const file of fixed)assert.ok(files.includes(file),'Missing release asset: '+file)
 const assets=files.filter(file=>file.startsWith('assets/'))
 assert.ok(assets.some(file=>file.endsWith('.js'))&&assets.some(file=>file.endsWith('.css')),'Missing compiled bundle')

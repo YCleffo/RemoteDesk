@@ -1,3 +1,53 @@
+import schema from '../../../packages/protocol/keys.json'
+
+export type KeyCode = keyof typeof schema
+export type KeySpec = {
+  scan: number; extended?: boolean; virtual?: boolean; version?: number
+  modifier?: boolean; repeat?: boolean; en: string; ru?: string; shift?: string; ruShift?: string
+}
+export const keys: Readonly<Record<KeyCode, KeySpec>> = schema
+export type KeyboardVersion = 1 | 2
+export function supportedKey(code: string, version: KeyboardVersion = 2): code is KeyCode {
+  return Object.hasOwn(keys, code) && (keys[code as KeyCode].version ?? 1) <= version
+}
+export function keyLabel(code: KeyCode, language: 'en' | 'ru', shifted: boolean) {
+  const key = keys[code]
+  if (language === 'ru') {
+    if (shifted && key.ruShift) return key.ruShift
+    if (key.ru) return key.ru
+  }
+  return (shifted && key.shift) || key.en
+}
+export const mainRows: KeyCode[][] = [
+  ['Escape', 'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12'],
+  ['Backquote', 'Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7', 'Digit8', 'Digit9', 'Digit0', 'Minus', 'Equal', 'Backspace'],
+  ['Tab', 'KeyQ', 'KeyW', 'KeyE', 'KeyR', 'KeyT', 'KeyY', 'KeyU', 'KeyI', 'KeyO', 'KeyP', 'BracketLeft', 'BracketRight', 'Backslash'],
+  ['CapsLock', 'KeyA', 'KeyS', 'KeyD', 'KeyF', 'KeyG', 'KeyH', 'KeyJ', 'KeyK', 'KeyL', 'Semicolon', 'Quote', 'Enter'],
+  ['ShiftLeft', 'KeyZ', 'KeyX', 'KeyC', 'KeyV', 'KeyB', 'KeyN', 'KeyM', 'Comma', 'Period', 'Slash', 'ShiftRight'],
+  ['ControlLeft', 'MetaLeft', 'AltLeft', 'Space', 'AltRight', 'MetaRight', 'ContextMenu', 'ControlRight'],
+]
+export const navigation: KeyCode[] = [
+  'PrintScreen', 'ScrollLock', 'Pause', 'Insert', 'Home', 'PageUp', 'Delete', 'End', 'PageDown',
+  'ArrowUp', 'ArrowLeft', 'ArrowDown', 'ArrowRight',
+]
+export const numpad: KeyCode[] = [
+  'NumLock', 'NumpadDivide', 'NumpadMultiply', 'NumpadSubtract',
+  'Numpad7', 'Numpad8', 'Numpad9', 'NumpadAdd', 'Numpad4', 'Numpad5', 'Numpad6',
+  'Numpad1', 'Numpad2', 'Numpad3', 'NumpadEnter', 'Numpad0', 'NumpadDecimal',
+]
+
+// Regroup the same physical keys on narrow screens. Modifiers stay reachable
+// in every key section, including navigation and the separate keypad.
+export const phoneModifiers: KeyCode[] = [
+  'ControlLeft', 'MetaLeft', 'AltLeft', 'ShiftLeft',
+  'ControlRight', 'MetaRight', 'AltRight', 'ShiftRight',
+]
+export const phoneMain: KeyCode[] = [
+  ...mainRows.slice(2, 5).flat().filter(code => !keys[code].modifier), 'Backspace', 'Space',
+]
+export const phoneFunctions: KeyCode[] = [
+  ...mainRows.slice(0, 2).flat().filter(code => code !== 'Backspace'), 'ContextMenu',
+]
 export function videoPoint(rect: Pick<DOMRect, 'left' | 'top' | 'width' | 'height'>, width: number, height: number, x: number, y: number, clamp = false) {
   if (width <= 0 || height <= 0 || rect.width <= 0 || rect.height <= 0) return undefined
   const scale = Math.min(rect.width / width, rect.height / height)
@@ -6,10 +56,6 @@ export function videoPoint(rect: Pick<DOMRect, 'left' | 'top' | 'width' | 'heigh
   const v = (y - rect.top - (rect.height - h) / 2) / h
   if (!clamp && (u < 0 || u > 1 || v < 0 || v > 1)) return undefined
   return { x: Math.round(Math.max(0, Math.min(1, u)) * 65535), y: Math.round(Math.max(0, Math.min(1, v)) * 65535) }
-}
-
-export function supportedKey(code: string): boolean {
-  return /^(Key[A-Z]|Digit[0-9]|F([1-9]|1[0-2])|Arrow(Left|Right|Up|Down)|Shift(Left|Right)|Control(Left|Right)|Alt(Left|Right)|Enter|Escape|Tab|Backspace|Space|Insert|Delete|Home|End|PageUp|PageDown|Minus|Equal|BracketLeft|BracketRight|Backslash|Semicolon|Quote|Backquote|Comma|Period|Slash)$/.test(code)
 }
 
 export type Zoom = { scale: number; x: number; y: number }

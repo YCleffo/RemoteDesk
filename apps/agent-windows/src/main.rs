@@ -1,6 +1,10 @@
 #[cfg(windows)]
+mod audio;
+#[cfg(windows)]
 mod capture;
 mod command;
+#[cfg(windows)]
+mod desktop_audio;
 #[cfg(windows)]
 mod desktop_host;
 #[cfg(windows)]
@@ -8,11 +12,17 @@ mod desktop_input;
 #[cfg(windows)]
 mod desktop_peer;
 #[cfg(windows)]
+mod desktop_video;
+#[cfg(windows)]
 mod encode_bench;
 #[cfg(windows)]
 mod encoder;
 #[cfg(windows)]
+mod exchange;
+#[cfg(windows)]
 mod h264;
+#[cfg(windows)]
+mod hardware;
 #[cfg(windows)]
 mod hardware_bench;
 #[cfg(windows)]
@@ -103,7 +113,9 @@ fn run() -> Result<(), String> {
                     unsafe { windows::Win32::System::Console::FreeConsole() }
                         .map_err(|_| "could not detach RemoteDesk from the console")?;
                 }
-                tray::run(None, Some((desktop_host::Host::new(display), api)))
+                let monitors = capture::monitors(display)
+                    .map_err(|_| "selected display missing, rotated or unsupported")?;
+                tray::run(None, Some((desktop_host::Host::new(monitors), api)))
                     .map_err(|e| e.to_string())?;
             }
             #[cfg(not(windows))]

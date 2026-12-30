@@ -7,7 +7,7 @@ publish = false
 [target.'cfg(windows)'.dependencies]
 tauri = { version = "=2.13.0", default-features = false, features = ["wry"] }
 url = "2"
-ureq = { version = "=3.6.0", default-features = false, features = ["json"] }
+ureq = { version = "=3.6.0", default-features = false, features = ["json", "native-tls-no-default"] }
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

@@ -1,5 +1,9 @@
 use serde::Deserialize;
-use std::{collections::BTreeSet, mem::size_of};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    mem::size_of,
+    sync::OnceLock,
+};
 use windows::Win32::{
     Foundation::RECT,
     UI::{
@@ -44,56 +48,27 @@ impl Input {
     }
 }
 
-fn key(code: &str) -> Option<(u16, bool)> {
-    let b = code.as_bytes();
-    if let [b'K', b'e', b'y', a @ b'A'..=b'Z'] = b {
-        return Some((u16::from(*a), false));
-    }
-    if let [b'D', b'i', b'g', b'i', b't', a @ b'0'..=b'9'] = b {
-        return Some((u16::from(*a), false));
-    }
-    if let Some(s) = code.strip_prefix('F')
-        && let Ok(n) = s.parse::<u16>()
-        && (1..=12).contains(&n)
-        && s.len() == n.to_string().len()
-    {
-        return Some((VK_F1.0 + n - 1, false));
-    }
-    Some(match code {
-        "AltLeft" => (VK_LMENU.0, false),
-        "AltRight" => (VK_RMENU.0, true),
-        "ShiftLeft" => (VK_LSHIFT.0, false),
-        "ShiftRight" => (VK_RSHIFT.0, false),
-        "ControlLeft" => (VK_LCONTROL.0, false),
-        "ControlRight" => (VK_RCONTROL.0, true),
-        "ArrowLeft" => (VK_LEFT.0, true),
-        "ArrowRight" => (VK_RIGHT.0, true),
-        "ArrowUp" => (VK_UP.0, true),
-        "ArrowDown" => (VK_DOWN.0, true),
-        "Home" => (VK_HOME.0, true),
-        "End" => (VK_END.0, true),
-        "PageUp" => (VK_PRIOR.0, true),
-        "PageDown" => (VK_NEXT.0, true),
-        "Insert" => (VK_INSERT.0, true),
-        "Delete" => (VK_DELETE.0, true),
-        "Enter" => (VK_RETURN.0, false),
-        "Backspace" => (VK_BACK.0, false),
-        "Escape" => (VK_ESCAPE.0, false),
-        "Tab" => (VK_TAB.0, false),
-        "Space" => (VK_SPACE.0, false),
-        "Minus" => (VK_OEM_MINUS.0, false),
-        "Equal" => (VK_OEM_PLUS.0, false),
-        "BracketLeft" => (VK_OEM_4.0, false),
-        "BracketRight" => (VK_OEM_6.0, false),
-        "Backslash" => (VK_OEM_5.0, false),
-        "Semicolon" => (VK_OEM_1.0, false),
-        "Quote" => (VK_OEM_7.0, false),
-        "Backquote" => (VK_OEM_3.0, false),
-        "Comma" => (VK_OEM_COMMA.0, false),
-        "Period" => (VK_OEM_PERIOD.0, false),
-        "Slash" => (VK_OEM_2.0, false),
-        _ => return None,
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+struct PhysicalKey {
+    scan: u16,
+    #[serde(default)]
+    extended: bool,
+    #[serde(default, rename = "virtual")]
+    pause: bool,
+    #[serde(default)]
+    repeat: bool,
+}
+
+fn keymap() -> &'static BTreeMap<String, PhysicalKey> {
+    static KEYS: OnceLock<BTreeMap<String, PhysicalKey>> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../packages/protocol/keys.json"))
+            .expect("compiled physical key table")
     })
+}
+
+fn key(code: &str) -> Option<PhysicalKey> {
+    keymap().get(code).copied()
 }
 
 fn inject(elements: &[INPUT]) -> Result<(), &'static str> {
@@ -118,17 +93,20 @@ fn keyboard(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
         },
     }
 }
-fn keys(vk: u16, extended: bool, down: bool) -> Result<(), &'static str> {
-    let flags = if down {
+fn physical_event(key: PhysicalKey, down: bool) -> INPUT {
+    let mut flags = if down {
         KEYBD_EVENT_FLAGS(0)
     } else {
         KEYEVENTF_KEYUP
-    } | if extended {
-        KEYEVENTF_EXTENDEDKEY
-    } else {
-        KEYBD_EVENT_FLAGS(0)
     };
-    inject(&[keyboard(vk, 0, flags)])
+    // Pause has an E1 sequence that KEYEVENTF_EXTENDEDKEY (E0) cannot express.
+    if key.pause {
+        return keyboard(VK_PAUSE.0, 0, flags);
+    }
+    if key.extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    keyboard(0, key.scan, flags | KEYEVENTF_SCANCODE)
 }
 fn mouse(
     mut flags: MOUSE_EVENT_FLAGS,
@@ -187,15 +165,15 @@ fn coordinate(sample: u16, start: i32, end: i32) -> i32 {
 
 #[derive(Default)]
 pub struct Injector {
-    keys: BTreeSet<(u16, bool)>,
+    keys: BTreeSet<PhysicalKey>,
     buttons: BTreeSet<u8>,
     pointer: Option<(i32, i32)>,
 }
 impl Injector {
     pub fn release(&mut self) {
         self.pointer = None;
-        for (vk, ext) in std::mem::take(&mut self.keys) {
-            let _ = keys(vk, ext, false);
+        for pressed in std::mem::take(&mut self.keys) {
+            let _ = inject(&[physical_event(pressed, false)]);
         }
         for b in std::mem::take(&mut self.buttons) {
             let _ = mouse(button_flag(b, false), 0, None);
@@ -229,19 +207,20 @@ impl Injector {
                 }
             }
             Input::Key { code, down } => {
-                let (vk, ext) = key(&code).ok_or("unsupported key")?;
-                if self.keys.contains(&(vk, ext)) == down {
+                let physical = key(&code).ok_or("unsupported key")?;
+                let held = self.keys.contains(&physical);
+                if held == down && !(down && physical.repeat) {
                     return Ok(());
                 }
-                if down && self.keys.len() >= 16 {
+                if down && !held && self.keys.len() >= 16 {
                     self.release();
                     return Err("pressed key limit");
                 }
-                keys(vk, ext, down)?;
+                inject(&[physical_event(physical, down)])?;
                 if down {
-                    self.keys.insert((vk, ext));
+                    self.keys.insert(physical);
                 } else {
-                    self.keys.remove(&(vk, ext));
+                    self.keys.remove(&physical);
                 }
             }
             Input::Text { text } => {
@@ -286,12 +265,107 @@ mod tests {
     #[test]
     fn strictly_bounded_v1_and_scope_of_input() {
         assert!(Input::parse(br#"{"t":"key","code":"ControlLeft","down":true}"#).is_some());
-        assert!(Input::parse(br#"{"t":"key","code":"MetaLeft","down":true}"#).is_none());
+        assert!(Input::parse(br#"{"t":"key","code":"Fn","down":true}"#).is_none());
         assert!(Input::parse(br#"{"t":"move","x":0,"y":65536}"#).is_none());
         assert!(Input::parse(br#"{"t":"wheel","x":4,"y":-5}"#).is_none());
         assert!(Input::parse(br#"{"t":"release","extra":true}"#).is_none());
         assert!(Input::parse(br#"{"t":"text","text":"\u0001"}"#).is_none());
     }
+    #[test]
+    fn physical_keyboard_is_complete_and_has_distinct_scan_codes() {
+        assert_eq!(keymap().len(), 104);
+        let mut seen = BTreeSet::new();
+        for (code, key) in keymap() {
+            let msg = serde_json::json!({"t":"key", "code":code, "down":true});
+            assert!(Input::parse(msg.to_string().as_bytes()).is_some());
+            assert!(seen.insert((key.scan, key.extended, key.pause)));
+            for down in [true, false] {
+                // SAFETY: physical_event initializes the keyboard variant for every key.
+                let k = unsafe { physical_event(*key, down).Anonymous.ki };
+                assert_eq!(k.dwFlags.contains(KEYEVENTF_KEYUP), !down);
+                assert_eq!(k.dwFlags.contains(KEYEVENTF_EXTENDEDKEY), key.extended);
+                if code == "Pause" {
+                    assert_eq!(k.wVk, VK_PAUSE);
+                } else {
+                    assert_eq!(k.wVk.0, 0);
+                    assert!(k.dwFlags.contains(KEYEVENTF_SCANCODE));
+                    assert_eq!(k.wScan, key.scan);
+                }
+            }
+        }
+        for (code, scan, extended) in [
+            ("Enter", 0x1c, false),
+            ("NumpadEnter", 0x1c, true),
+            ("Digit1", 0x02, false),
+            ("Numpad1", 0x4f, false),
+            ("End", 0x4f, true),
+            ("NumpadDivide", 0x35, true),
+            ("NumpadDecimal", 0x53, false),
+            ("Delete", 0x53, true),
+            ("MetaRight", 0x5c, true),
+            ("ShiftRight", 0x36, false),
+            ("ControlRight", 0x1d, true),
+            ("NumLock", 0x45, false),
+            ("PrintScreen", 0x37, true),
+            ("ContextMenu", 0x5d, true),
+        ] {
+            let k = key(code).unwrap();
+            assert_eq!((k.scan, k.extended), (scan, extended), "{code}");
+        }
+    }
+    #[test]
+    fn windows_maps_special_keys_without_changing_the_desktop() {
+        // MAPVK_VSC_TO_VK_EX distinguishes E0 from non-prefixed keys. Unlike
+        // Pause (E1), NumLock maps to a plain 0x45. Digits on the keypad depend
+        // on NumLock state, so check their physical positions in reverse.
+        for (code, vk) in [
+            ("Enter", VK_RETURN),
+            ("NumpadEnter", VK_RETURN),
+            ("PrintScreen", VK_SNAPSHOT),
+            ("ScrollLock", VK_SCROLL),
+            ("NumLock", VK_NUMLOCK),
+            ("ControlLeft", VK_LCONTROL),
+            ("ControlRight", VK_RCONTROL),
+            ("ShiftLeft", VK_LSHIFT),
+            ("ShiftRight", VK_RSHIFT),
+            ("AltLeft", VK_LMENU),
+            ("AltRight", VK_RMENU),
+            ("MetaLeft", VK_LWIN),
+            ("MetaRight", VK_RWIN),
+            ("ContextMenu", VK_APPS),
+            ("Insert", VK_INSERT),
+            ("Home", VK_HOME),
+            ("End", VK_END),
+            ("Delete", VK_DELETE),
+            ("PageUp", VK_PRIOR),
+            ("PageDown", VK_NEXT),
+            ("ArrowUp", VK_UP),
+            ("ArrowDown", VK_DOWN),
+            ("ArrowLeft", VK_LEFT),
+            ("ArrowRight", VK_RIGHT),
+            ("NumpadDivide", VK_DIVIDE),
+            ("NumpadAdd", VK_ADD),
+            ("NumpadSubtract", VK_SUBTRACT),
+            ("NumpadMultiply", VK_MULTIPLY),
+        ] {
+            let k = key(code).unwrap();
+            let scan = u32::from(k.scan) | if k.extended { 0xe000 } else { 0 };
+            // SAFETY: read-only translation of an integer scan code.
+            assert_eq!(
+                unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) },
+                u32::from(vk.0),
+                "{code}"
+            );
+        }
+        for digit in 0..10 {
+            let code = format!("Numpad{digit}");
+            // SAFETY: same read-only translation in the other direction.
+            let scan =
+                unsafe { MapVirtualKeyW(u32::from(VK_NUMPAD0.0) + digit, MAPVK_VK_TO_VSC_EX) };
+            assert_eq!(scan, u32::from(key(&code).unwrap().scan), "{code}");
+        }
+    }
+
     #[test]
     fn physical_pixel_mapping_includes_negative_monitor_origin() {
         assert_eq!(coordinate(0, -1920, 0), -1920);

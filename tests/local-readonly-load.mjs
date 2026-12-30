@@ -2,10 +2,13 @@
 import assert from 'node:assert/strict'
 import { performance } from 'node:perf_hooks'
 
-const base = 'http://127.0.0.1:8080'
+import { localHTTPS } from './local-origin.mjs'
+
+const lan = process.argv.includes('--lan')
+const base = lan ? localHTTPS() : 'http://127.0.0.1:8080'
 const workers = 8
 const rounds = 10
-const paths = ['/healthz', '/readyz', '/api/v1/status', '/api/v1/auth/me']
+const paths = lan ? ['/api/v1/status', '/api/v1/auth/me'] : ['/healthz', '/readyz', '/api/v1/status', '/api/v1/auth/me']
 const timings = []
 const overall = AbortSignal.timeout(20000)
 async function check(path) {

@@ -18,6 +18,10 @@ struct Device {
     id: String,
     name: String,
     revoked: bool,
+    #[serde(default)]
+    online: bool,
+    #[serde(default, rename = "dataVersion")]
+    data_version: u8,
 }
 
 fn entry() -> Result<keyring::Entry, String> {
@@ -231,6 +235,14 @@ pub fn status() -> Result<(), String> {
         "Registered device {} ({:?}). Registration does not grant remote access.",
         device.id, device.name
     );
+    if device.online {
+        println!(
+            "Host online. Data protocol version: {}.",
+            device.data_version
+        );
+    } else {
+        println!("No current host presence reported by this server.");
+    }
     Ok(())
 }
 

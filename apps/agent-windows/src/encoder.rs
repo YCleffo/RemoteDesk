@@ -115,10 +115,15 @@ fn enumerate(codec: GUID, flags: MFT_ENUM_FLAG) -> Result<Vec<String>> {
     Ok(names)
 }
 
-pub fn initialize() -> Result<(Com, MediaFoundation)> {
-    // SAFETY: COM and MF startup/shutdown are paired by thread-local RAII guards.
+pub fn initialize_com() -> Result<Com> {
+    // SAFETY: paired with CoUninitialize on this thread by Com.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
-    let _com = Com;
+    Ok(Com)
+}
+
+pub fn initialize() -> Result<(Com, MediaFoundation)> {
+    let _com = initialize_com()?;
+    // SAFETY: MF shutdown precedes dropping the thread-local COM guard.
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE)? };
     let _mf = MediaFoundation;
     Ok((_com, _mf))

@@ -6,3 +6,7 @@ resolver = "2"
 # conversion optimized without changing the dev profile of the other apps.
 [profile.dev.package.remotedesk-agent]
 opt-level = 2
+
+# Keep real-time Opus encoding within its 20 ms frame budget in LAN builds.
+[profile.dev.package.opus1]
+opt-level = 2

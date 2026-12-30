@@ -1,9 +1,10 @@
 import { defineStore } from 'pinia'
+import type { DataRights } from './desktop-data'
 
 type Account = { id: string; email: string }
-export type Device = { id: string; name: string; createdAt: string; revoked: boolean; online?: boolean; local?: boolean }
+export type Device = { id: string; name: string; createdAt: string; revoked: boolean; online?: boolean; local?: boolean; dataVersion?: number; mediaVersion?: number; monitorCount?: number }
 type Enrollment = { id: string; code: string; expiresAt: string }
-export type Grant = { id: string; deviceId: string; scope: 'view' | 'control'; createdAt?: string; expiresAt: string; active: boolean; kind?: 'desktop' | 'diagnostic' }
+export type Grant = { id: string; deviceId: string; scope: 'view' | 'control'; data?: DataRights; audio?: boolean; monitors?: number; createdAt?: string; expiresAt: string; active: boolean; kind?: 'desktop' | 'diagnostic' }
 export class ApiError extends Error {
   constructor(public status: number, public code: string) { super(code) }
 }

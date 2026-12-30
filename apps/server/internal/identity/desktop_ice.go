@@ -66,6 +66,14 @@ func ParseDesktopICE(stun, turn, secret string) (DesktopICE, error) {
 
 func (a *API) ConfigureDesktopICE(ice DesktopICE) { a.desktopICE = ice }
 
+func (c DesktopICE) forSession(directOnly bool) DesktopICE {
+	if directOnly {
+		// Both peers must gather without TURN. Do not issue any relay credentials.
+		return DesktopICE{stun: c.stun}
+	}
+	return c
+}
+
 func (c DesktopICE) servers(id string, agent bool, expires time.Time) []iceServer {
 	servers := make([]iceServer, 0, 2)
 	if len(c.stun) > 0 {
@@ -105,13 +113,13 @@ func (a *API) desktopICEServers(agent bool) http.HandlerFunc {
 		if _, ok := a.authorizeDesktop(w, r, id, principal, agent); !ok {
 			return
 		}
-		expires, exists := a.signals.desktopExpiry(id)
+		expires, directOnly, exists := a.signals.desktopICEPolicy(id)
 		if !exists {
 			fail(w, 404, "desktop_ended")
 			return
 		}
 		respond(w, 200, struct {
 			ICEServers []iceServer `json:"iceServers"`
-		}{a.desktopICE.servers(id, agent, expires)})
+		}{a.desktopICE.forSession(directOnly).servers(id, agent, expires)})
 	}
 }

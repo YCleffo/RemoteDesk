@@ -26,7 +26,78 @@ type candidate struct {
 	Index     uint16 `json:"sdpMLineIndex"`
 }
 
+// Data rights live only as long as the authenticated desktop exchange.
+type DataRights struct {
+	List      bool `json:"list,omitempty"`
+	Read      bool `json:"read,omitempty"`
+	Write     bool `json:"write,omitempty"`
+	Folders   bool `json:"folders,omitempty"`
+	Replace   bool `json:"replace,omitempty"`
+	Clipboard bool `json:"clipboard,omitempty"`
+}
+
+func (p DataRights) valid(scope string) bool {
+	if p == (DataRights{}) {
+		return true
+	}
+	return scope == "control" && (!(p.Read || p.Write) || p.List) &&
+		(!(p.Folders || p.Replace) || p.Write)
+}
+
+// Audio and monitor selection are independent of control and data rights.
+const maxMonitors = 8
+
+type DesktopRights struct {
+	Data     DataRights `json:"data,omitzero"`
+	Audio    bool       `json:"audio,omitempty"`
+	Monitors uint8      `json:"monitors,omitempty"`
+}
+type HostFeatures struct {
+	DataVersion  uint8 `json:"dataVersion,omitempty"`
+	MediaVersion uint8 `json:"mediaVersion,omitempty"`
+	MonitorCount uint8 `json:"monitorCount,omitempty"`
+}
+
+func (f HostFeatures) supports(p DesktopRights) bool {
+	return (p.Data == (DataRights{}) || f.DataVersion == 1) && (!p.Audio || f.MediaVersion == 1) &&
+		(p.Monitors == 0 || (f.MediaVersion == 1 && p.Monitors >= 2 && p.Monitors <= maxMonitors && p.Monitors == f.MonitorCount))
+}
+
+type hostPresence struct {
+	until    time.Time
+	features HostFeatures
+}
+
+// VideoSettings are viewer preferences and may change on each authenticated poll.
+type VideoSettings struct {
+	Quality  string `json:"quality,omitempty"`
+	FPS      uint8  `json:"fps,omitempty"`
+	MaxKbps  uint16 `json:"maxKbps,omitempty"`
+	Software bool   `json:"software,omitempty"`
+}
+
+func (v VideoSettings) valid() bool {
+	switch v.FPS {
+	case 0, 10, 15, 20, 24, 30:
+	default:
+		return false
+	}
+	switch v.MaxKbps {
+	case 0, 500, 750, 1000, 1500, 2000, 2500, 3000, 4000:
+	default:
+		return false
+	}
+	return v.Quality == "" || v.Quality == "economy" || v.Quality == "detail"
+}
+
 type desktopExchange struct {
+	directOnly                                 bool
+	video                                      VideoSettings
+	rights                                     DesktopRights
+	mediaVersion                               uint8
+	encoder                                    string
+	muted, audioUnavailable                    bool
+	monitor, shownMonitor                      uint8
 	offerHash                                  [32]byte
 	device, login, scope                       string
 	consentBy, negotiateBy, browserBy, agentBy time.Time
@@ -54,13 +125,21 @@ func sooner(a, b time.Time) time.Time {
 }
 
 type desktopSnapshot struct {
-	ID          string      `json:"id"`
-	Scope       string      `json:"scope"`
-	Phase       string      `json:"phase"`
-	Offer       string      `json:"offer,omitempty"`
-	Answer      string      `json:"answer,omitempty"`
-	Candidates  []candidate `json:"candidates,omitempty"`
-	LeaseMillis int64       `json:"leaseMs,omitempty"`
+	DirectOnly bool `json:"directOnly,omitempty"`
+	DesktopRights
+	MediaVersion uint8  `json:"mediaVersion,omitempty"`
+	Encoder      string `json:"encoder,omitempty"`
+	Monitor      uint8  `json:"monitor,omitempty"`
+	VideoSettings
+	AudioMuted       bool        `json:"audioMuted,omitempty"`
+	AudioUnavailable bool        `json:"audioUnavailable,omitempty"`
+	ID               string      `json:"id"`
+	Scope            string      `json:"scope"`
+	Phase            string      `json:"phase"`
+	Offer            string      `json:"offer,omitempty"`
+	Answer           string      `json:"answer,omitempty"`
+	Candidates       []candidate `json:"candidates,omitempty"`
+	LeaseMillis      int64       `json:"leaseMs,omitempty"`
 }
 
 func (s *signalStore) deleteDesktop(id string) {
@@ -92,23 +171,37 @@ func (s *signalStore) desktopExists(id string) bool {
 	s.purge()
 	return s.items[id].desktop != nil
 }
-func (s *signalStore) desktopReplayMatches(id, offer string) bool {
+func (s *signalStore) desktopRights(id string) (DesktopRights, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.purge()
-	return s.items[id].desktop != nil && s.items[id].desktop.offerHash == sha256.Sum256([]byte(offer))
+	if d := s.items[id].desktop; d != nil {
+		return d.rights, true
+	}
+	return DesktopRights{}, false
 }
-func (s *signalStore) desktopExpiry(id string) (time.Time, bool) {
+func (s *signalStore) desktopReplayMatches(id, offer string, rights DesktopRights, directOnly bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.purge()
+	d := s.items[id].desktop
+	return d != nil && d.rights == rights && d.directOnly == directOnly && d.offerHash == sha256.Sum256([]byte(offer))
+}
+func (s *signalStore) desktopICEPolicy(id string) (expires time.Time, directOnly, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.purge()
 	v := s.items[id]
-	return v.Expires, v.desktop != nil
+	return v.Expires, v.desktop != nil && v.desktop.directOnly, v.desktop != nil
 }
-func (s *signalStore) desktopPresence(device string) bool {
+func (s *signalStore) desktopPresence(device string) (bool, HostFeatures) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.presence[device].After(time.Now())
+	host := s.presence[device]
+	if !host.until.After(time.Now()) {
+		return false, HostFeatures{}
+	}
+	return true, host.features
 }
 func (s *signalStore) timerDesktop(id string) {
 	s.mu.Lock()
@@ -132,8 +225,11 @@ func (s *signalStore) createDesktop(g Grant, login, offer string) int {
 	defer s.mu.Unlock()
 	s.purge()
 	now := time.Now()
-	if !s.presence[g.DeviceID].After(now) {
+	if !s.presence[g.DeviceID].until.After(now) {
 		return 503
+	}
+	if !g.Data.valid(g.Scope) || !s.presence[g.DeviceID].features.supports(g.DesktopRights) {
+		return 422
 	}
 	if len(s.items) >= maxSignals {
 		return 429
@@ -155,7 +251,7 @@ func (s *signalStore) createDesktop(g Grant, login, offer string) int {
 	if s.items == nil {
 		s.items = make(map[string]exchange)
 	}
-	d := &desktopExchange{device: g.DeviceID, login: login, scope: g.Scope, offerHash: sha256.Sum256([]byte(offer)),
+	d := &desktopExchange{directOnly: g.DirectOnly, rights: g.DesktopRights, mediaVersion: s.presence[g.DeviceID].features.MediaVersion, device: g.DeviceID, login: login, scope: g.Scope, offerHash: sha256.Sum256([]byte(offer)),
 		consentBy: now.Add(desktopApproval), browserBy: now.Add(desktopLease)}
 	v := exchange{Offer: offer, Expires: g.Expires, desktop: d}
 	v.timer = time.AfterFunc(time.Until(d.deadline()), func() { s.timerDesktop(g.ID) })
@@ -164,32 +260,32 @@ func (s *signalStore) createDesktop(g Grant, login, offer string) int {
 }
 
 // Discovery is authenticated and returns only this device's current pending request.
-func (s *signalStore) discover(device string) string {
+func (s *signalStore) discover(device string, features HostFeatures) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.purge()
 	now := time.Now()
-	for id, until := range s.presence {
-		if !until.After(now) {
+	for id, host := range s.presence {
+		if !host.until.After(now) {
 			delete(s.presence, id)
 		}
 	}
 	if s.presence == nil {
-		s.presence = make(map[string]time.Time)
+		s.presence = make(map[string]hostPresence)
 	}
-	if len(s.presence) < 512 || s.presence[device].After(now) {
-		s.presence[device] = now.Add(desktopLease)
+	if len(s.presence) < 512 || s.presence[device].until.After(now) {
+		s.presence[device] = hostPresence{now.Add(desktopLease), features}
 	}
 	for id, v := range s.items {
-		if d := v.desktop; d != nil && d.device == device && d.agentBy.IsZero() {
+		if d := v.desktop; d != nil && d.device == device && d.agentBy.IsZero() && features.supports(d.rights) {
 			return id
 		}
 	}
 	return ""
 }
 
-func validDesktopSDP(raw, scope string, answer bool) bool {
-	if len(raw) == 0 || len(raw) > maxSDP {
+func validDesktopSDP(raw, scope string, answer, audio bool) bool {
+	if len(raw) == 0 || len(raw) > maxSDP || (scope != "view" && scope != "control") {
 		return false
 	}
 	var desc sdp.SessionDescription
@@ -197,58 +293,83 @@ func validDesktopSDP(raw, scope string, answer bool) bool {
 		return false
 	}
 	m := desc.MediaDescriptions
-	if (scope == "view" && len(m) != 1) || (scope == "control" && len(m) != 2) {
-		return false
-	}
-	if m[0].MediaName.Media != "video" || m[0].MediaName.Port.Value == 0 || strings.Join(m[0].MediaName.Protos, "/") != "UDP/TLS/RTP/SAVPF" {
-		return false
-	}
 	direction := "recvonly"
 	if answer {
 		direction = "sendonly"
 	}
-	if _, ok := m[0].Attribute(direction); !ok {
-		return false
-	}
-	for _, opposite := range []string{"inactive", "sendrecv", "sendonly", "recvonly"} {
-		if _, ok := m[0].Attribute(opposite); ok && opposite != direction {
+	track := func(index int, kind, codec string) bool {
+		if index >= len(m) {
 			return false
 		}
-	}
-	h264 := false
-	for _, attr := range m[0].Attributes {
-		if attr.Key == "rtpmap" && strings.HasSuffix(strings.ToUpper(attr.Value), " H264/90000") {
-			h264 = true
+		media := m[index]
+		if media.MediaName.Media != kind || media.MediaName.Port.Value == 0 || strings.Join(media.MediaName.Protos, "/") != "UDP/TLS/RTP/SAVPF" || !hasDTLSICE(&desc, media) {
+			return false
 		}
-	}
-	if !h264 {
+		if _, ok := media.Attribute(direction); !ok {
+			return false
+		}
+		for _, opposite := range []string{"inactive", "sendrecv", "sendonly", "recvonly"} {
+			if _, ok := media.Attribute(opposite); ok && opposite != direction {
+				return false
+			}
+		}
+		for _, attr := range media.Attributes {
+			if attr.Key == "rtpmap" && strings.HasSuffix(strings.ToUpper(attr.Value), " "+codec) {
+				return true
+			}
+		}
 		return false
 	}
-	if len(m) == 2 {
-		app := m[1]
+	if !track(0, "video", "H264/90000") {
+		return false
+	}
+	next := 1
+	if audio {
+		if !track(next, "audio", "OPUS/48000/2") {
+			return false
+		}
+		next++
+	}
+	if scope == "control" {
+		if next >= len(m) {
+			return false
+		}
+		app := m[next]
 		port, _ := app.Attribute("sctp-port")
 		if app.MediaName.Media != "application" || app.MediaName.Port.Value == 0 || strings.Join(app.MediaName.Protos, "/") != "UDP/DTLS/SCTP" || strings.Join(app.MediaName.Formats, " ") != "webrtc-datachannel" || port != "5000" {
 			return false
 		}
+		next++
 	}
-	if !hasDTLSICE(&desc, m[0]) {
-		return false
-	}
-	return true
+	return next == len(m)
 }
 
 type desktopUpdate struct {
-	Answer     string      `json:"answer,omitempty"`
-	Connected  bool        `json:"connected,omitempty"`
-	Candidates []candidate `json:"candidates,omitempty"`
+	DesktopRights
+	Encoder string `json:"encoder,omitempty"`
+	Monitor uint8  `json:"monitor,omitempty"`
+	VideoSettings
+	AudioMuted       bool        `json:"audioMuted,omitempty"`
+	AudioUnavailable bool        `json:"audioUnavailable,omitempty"`
+	Answer           string      `json:"answer,omitempty"`
+	Connected        bool        `json:"connected,omitempty"`
+	Candidates       []candidate `json:"candidates,omitempty"`
 }
 
 func (u desktopUpdate) valid(agent bool) bool {
+	if u.DesktopRights != (DesktopRights{}) && u.Answer == "" {
+		return false
+	}
+	if (agent && (u.VideoSettings != (VideoSettings{}) || u.AudioMuted)) || (!agent && (u.AudioUnavailable || u.Encoder != "")) ||
+		(u.Encoder != "" && u.Encoder != "hardware" && u.Encoder != "software") ||
+		!u.VideoSettings.valid() {
+		return false
+	}
 	if (!agent && (u.Answer != "" || u.Connected)) || (u.Answer != "" && len(u.Candidates) != 0) || len(u.Candidates) > 8 {
 		return false
 	}
 	for _, c := range u.Candidates {
-		if len(c.Candidate) > 512 || !strings.HasPrefix(c.Candidate, "candidate:") || len(c.Mid) > 16 || c.Index > 1 ||
+		if len(c.Candidate) > 512 || !strings.HasPrefix(c.Candidate, "candidate:") || len(c.Mid) > 16 || c.Index > 2 ||
 			strings.ContainsFunc(c.Candidate+c.Mid, func(r rune) bool { return r < 32 || r > 126 || r == '"' || r == '\\' }) {
 			return false
 		}
@@ -266,6 +387,15 @@ func (s *signalStore) exchangeDesktop(id string, agent bool, update desktopUpdat
 		return desktopSnapshot{}, 404
 	}
 	now := time.Now()
+	if !update.valid(agent) || (update.Answer != "" && (!agent || d.rights != update.DesktopRights)) ||
+		((update.AudioMuted || update.AudioUnavailable) && !d.rights.Audio) || ((update.VideoSettings != (VideoSettings{}) || update.Encoder != "") && d.mediaVersion != 1) {
+		return desktopSnapshot{}, 403
+	}
+	if (update.Monitor != 0 && (update.Monitor >= d.rights.Monitors || !d.connected)) ||
+		(agent && update.Monitor != d.monitor && update.Monitor != d.shownMonitor) ||
+		(!agent && d.monitor != d.shownMonitor && update.Monitor != d.monitor) {
+		return desktopSnapshot{}, 403
+	}
 	if agent && !d.agentBy.IsZero() && update.Answer != "" && v.Answer != update.Answer {
 		return desktopSnapshot{}, 409
 	}
@@ -285,6 +415,9 @@ func (s *signalStore) exchangeDesktop(id string, agent bool, update desktopUpdat
 		}
 		next := *dst
 		for _, c := range update.Candidates {
+			if (c.Index >= 1 && d.scope != "control" && !d.rights.Audio) || (c.Index >= 2 && (d.scope != "control" || !d.rights.Audio)) {
+				return desktopSnapshot{}, 400
+			}
 			found := false
 			for _, existing := range next {
 				if existing == c {
@@ -304,11 +437,21 @@ func (s *signalStore) exchangeDesktop(id string, agent bool, update desktopUpdat
 	if agent && !d.agentBy.IsZero() {
 		d.agentBy = now.Add(desktopLease)
 		d.connected = d.connected || update.Connected
-		s.presence[d.device] = d.agentBy
+		d.audioUnavailable = update.AudioUnavailable
+		d.shownMonitor = update.Monitor
+		d.encoder = update.Encoder
+		s.presence[d.device] = hostPresence{d.agentBy, s.presence[d.device].features}
 	} else if !agent {
 		d.browserBy = now.Add(desktopLease)
+		d.video = update.VideoSettings
+		d.muted = update.AudioMuted
+		d.monitor = update.Monitor
 	}
-	snap := desktopSnapshot{ID: id, Scope: d.scope, Phase: "awaiting-approval"}
+	snap := desktopSnapshot{
+		DesktopRights: d.rights, MediaVersion: d.mediaVersion, Encoder: d.encoder,
+		DirectOnly: d.directOnly, VideoSettings: d.video, AudioMuted: d.muted, AudioUnavailable: d.audioUnavailable,
+		ID: id, Scope: d.scope, Phase: "awaiting-approval",
+	}
 	if !d.agentBy.IsZero() {
 		snap.Phase = "connecting"
 		if d.connected {
@@ -317,9 +460,11 @@ func (s *signalStore) exchangeDesktop(id string, agent bool, update desktopUpdat
 		snap.LeaseMillis = time.Until(sooner(v.Expires, d.deadline())).Milliseconds()
 	}
 	if agent {
+		snap.Monitor = d.monitor
 		snap.Offer = v.Offer
 		snap.Candidates = append([]candidate(nil), d.local...)
 	} else {
+		snap.Monitor = d.shownMonitor
 		snap.Answer = v.Answer
 		snap.Candidates = append([]candidate(nil), d.remote...)
 	}
@@ -362,15 +507,17 @@ func (a *API) createDesktop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		ID     string `json:"id"`
-		Device string `json:"deviceId"`
-		Scope  string `json:"scope"`
-		Offer  string `json:"offer"`
+		ID         string `json:"id"`
+		Device     string `json:"deviceId"`
+		Scope      string `json:"scope"`
+		Offer      string `json:"offer"`
+		DirectOnly bool   `json:"directOnly,omitempty"`
+		DesktopRights
 	}
 	if !decode(w, r, &body) {
 		return
 	}
-	if !uuidText.MatchString(body.ID) || (body.Scope != "view" && body.Scope != "control") || !validDesktopSDP(body.Offer, body.Scope, false) {
+	if body.Monitors == 1 || body.Monitors > maxMonitors || !body.Data.valid(body.Scope) || !uuidText.MatchString(body.ID) || (body.Scope != "view" && body.Scope != "control") || !validDesktopSDP(body.Offer, body.Scope, false, body.Audio) {
 		fail(w, 400, "invalid_desktop_request")
 		return
 	}
@@ -405,12 +552,12 @@ func (a *API) createDesktop(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
-	g := Grant{ID: body.ID, DeviceID: device, Scope: body.Scope, Kind: "desktop", Active: true}
+	g := Grant{DirectOnly: body.DirectOnly, DesktopRights: body.DesktopRights, ID: body.ID, DeviceID: device, Scope: body.Scope, Kind: "desktop", Active: true}
 	err = tx.QueryRow(r.Context(), `INSERT INTO connection_grants(id,account_id,auth_session_id,device_id,scope,expires_at,kind)
 	VALUES($1,$2,$3,$4,$5,clock_timestamp()+interval '30 minutes','desktop') ON CONFLICT(id) DO NOTHING RETURNING expires_at`, g.ID, p.Account, login, device, g.Scope).Scan(&g.Expires)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = tx.QueryRow(r.Context(), `SELECT expires_at FROM connection_grants WHERE id=$1 AND auth_session_id=$2 AND device_id=$3 AND scope=$4 AND kind='desktop' AND revoked_at IS NULL AND expires_at>clock_timestamp()`, g.ID, login, device, g.Scope).Scan(&g.Expires)
-		if errors.Is(err, pgx.ErrNoRows) || (err == nil && !a.signals.desktopReplayMatches(g.ID, body.Offer)) {
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && !a.signals.desktopReplayMatches(g.ID, body.Offer, body.DesktopRights, body.DirectOnly)) {
 			fail(w, 409, "request_already_used")
 			return
 		}
@@ -427,6 +574,9 @@ func (a *API) createDesktop(w http.ResponseWriter, r *http.Request) {
 	}
 	if code := a.signals.createDesktop(g, login, body.Offer); code != 201 {
 		reason := "host_busy"
+		if code == 422 {
+			reason = "host_data_unavailable"
+		}
 		if code == 503 {
 			reason = "host_offline"
 		}
@@ -488,7 +638,15 @@ func (a *API) discoverDesktop(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	id := a.signals.discover(device)
+	var hello HostFeatures
+	if !decode(w, r, &hello) {
+		return
+	}
+	if hello.DataVersion > 1 || hello.MediaVersion > 1 || hello.MonitorCount > maxMonitors || (hello.MonitorCount != 0 && hello.MediaVersion != 1) {
+		fail(w, 400, "invalid_data_version")
+		return
+	}
+	id := a.signals.discover(device, hello)
 	if id == "" {
 		w.WriteHeader(204)
 		return
@@ -519,17 +677,22 @@ func (a *API) updateDesktop(agent bool) http.HandlerFunc {
 		if !decode(w, r, &u) {
 			return
 		}
-		if !u.valid(agent) || (u.Answer != "" && !validDesktopSDP(u.Answer, scope, true)) {
+		if !u.valid(agent) || (u.Answer != "" && !validDesktopSDP(u.Answer, scope, true, u.Audio)) {
 			fail(w, 400, "invalid_desktop_signal")
 			return
 		}
 		if u.Answer != "" {
 			// Audit consent only from the authenticated, selected host. A failed write never activates the exchange.
-			if !a.signals.desktopExists(id) {
+			rights, exists := a.signals.desktopRights(id)
+			if !exists {
 				fail(w, 404, "desktop_ended")
 				return
 			}
-			tag, err := a.db.Exec(r.Context(), `UPDATE connection_grants SET approved_at=COALESCE(approved_at,clock_timestamp()) WHERE id::text=$1 AND revoked_at IS NULL`, id)
+			if u.DesktopRights != rights {
+				fail(w, 403, "data_consent_mismatch")
+				return
+			}
+			tag, err := a.db.Exec(r.Context(), `UPDATE connection_grants SET approved_at=COALESCE(approved_at,clock_timestamp()) WHERE id::text=$1 AND device_id=$2 AND kind='desktop' AND revoked_at IS NULL AND expires_at>clock_timestamp()`, id, principal)
 			if err != nil {
 				internal(w, err)
 				return
