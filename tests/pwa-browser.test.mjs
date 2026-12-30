@@ -1,3 +1,4 @@
+import { stopBrowserProfile } from './browser-profile.mjs'
 import assert from 'node:assert/strict'
 import { checkThemes, checkControls, checkSettings, checkButtonLayout } from './viewer-controls.mjs'
 import { buildContract, openExchange } from './exchange-browser.mjs'
@@ -535,9 +536,7 @@ try {
   exchange?.abort()
   socket?.close()
   if(child?.pid)spawnSync('taskkill.exe',['/PID',String(child.pid),'/T','/F'],{windowsHide:true,stdio:'ignore',timeout:5000})
-  // Chromium may outlive its launcher; match only this invocation's profile.
-  const cleanup=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',"$p=$env:REMOTEDESK_OWNED_PROFILE; if(!$p){exit 1}; Get-CimInstance Win32_Process -Filter \"Name='msedge.exe' OR Name='chrome.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($p) } | ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }"],{env:{...process.env,REMOTEDESK_OWNED_PROFILE:profile},windowsHide:true,stdio:'ignore',timeout:10000})
   if(server){server.closeAllConnections();await new Promise(r=>server.close(r))}
+  stopBrowserProfile(profile)
   await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:200})
-  if(cleanup.error||cleanup.status!==0)throw new Error('Owned Chromium cleanup failed')
 }

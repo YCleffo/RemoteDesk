@@ -1,3 +1,4 @@
+import { stopBrowserProfile } from './browser-profile.mjs'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { spawn, spawnSync } from 'node:child_process'
@@ -140,14 +141,6 @@ function exit(child) {
     child.once('exit', code => resolve(code))
   })
 }
-function stopProfile() {
-  // Edge may launch a child browser and exit its initial process. Match only
-  // the unique profile created for this invocation; never close user browsers.
-  const cleanup = spawnSync('powershell.exe', ['-NoProfile','-NonInteractive','-Command',
-    "$p=$env:REMOTEDESK_OWNED_PROFILE; if(!$p){exit 1}; Get-CimInstance Win32_Process -Filter \"Name='msedge.exe' OR Name='chrome.exe' OR Name='msedgewebview2.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($p) } | ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }"
-  ], { env: {...process.env, REMOTEDESK_OWNED_PROFILE:join(dir,'profile')}, windowsHide:true, stdio:'ignore',timeout:10000 })
-  if (cleanup.error || cleanup.status !== 0) throw new Error('Owned browser cleanup failed')
-}
 function stopOwned(child) {
   if (child.pid && child.exitCode === null && child.signalCode === null) {
     spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 5000 })
@@ -249,7 +242,7 @@ try {
   } finally { clearTimeout(deadline) }
 } finally {
   for (const child of children.reverse()) stopOwned(child)
-  stopProfile()
   if (server) { server.closeAllConnections(); await new Promise(resolve=>server.close(resolve)) }
+  stopBrowserProfile(join(dir,'profile'))
   await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:200})
 }

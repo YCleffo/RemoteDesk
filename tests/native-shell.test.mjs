@@ -1,3 +1,4 @@
+import { stopBrowserProfile } from './browser-profile.mjs'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { spawn, spawnSync } from 'node:child_process'
@@ -53,10 +54,7 @@ try {
     server.closeAllConnections()
     await new Promise(r=>server.close(r))
   }
-  // The WebView2 runtime can keep a child process after its parent exits.
-  // Match only the exact temporary profile, not all WebView2 processes.
-  const cleanup=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',"$p=$env:REMOTEDESK_OWNED_PROFILE; if(!$p){exit 1}; Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($p) } | ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }"],{env:{...process.env,REMOTEDESK_OWNED_PROFILE:profile},windowsHide:true,stdio:'ignore',timeout:10000})
-  if(cleanup.error||cleanup.status!==0)throw new Error('Owned WebView2 cleanup failed')
+  stopBrowserProfile(profile)
   await rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:250})
 }
 
