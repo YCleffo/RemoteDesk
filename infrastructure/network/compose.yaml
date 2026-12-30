@@ -1,7 +1,7 @@
 name: remotedesk-network-test
 services:
   certgen:
-    image: golang:1.25-bookworm
+    image: golang:1.25-bookworm@sha256:3b4a11519ad929d1e1d261a12cff056f0c85b735253d7d861346b9c6f8b36437
     network_mode: none
     command:
       - /bin/sh
@@ -21,7 +21,7 @@ services:
       - turn_ca:/ca
     security_opt: ["no-new-privileges:true"]
   turn:
-    image: coturn/coturn:4.19.2-r0
+    image: coturn/coturn:4.19.2-r0@sha256:ccdbc51e6f072130b0fc9eebda21f8d026d0a25581746c52557e887818011a3f
     depends_on:
       certgen:
         condition: service_completed_successfully

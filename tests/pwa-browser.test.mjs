@@ -93,6 +93,7 @@ async function startFixture() {
         return res.end(`self.addEventListener('activate', event => event.waitUntil(self.clients.claim()))`)
       }
       if(path==='/api/v1/status'){
+        res.setHeader('X-RemoteDesk-Registration', logoutCount ? 'disabled' : 'enabled')
         res.setHeader('Content-Type','application/json')
         return res.end(JSON.stringify({service:'remotedesk',status:'ok',stage:'desktop',remoteAccess:true}))
       }
@@ -506,6 +507,7 @@ async function checkFixture(url) {
   await cdp('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:'dark'},{name:'display-mode',value:'standalone'}]})
   await cdp('Page.reload',{ignoreCache:false})
   await until(()=>evaluate("document.readyState==='complete' && document.querySelector('.auth-panel button[type=submit]')?.disabled===false && window.fixtureInitialPalette"))
+  assert.equal(await evaluate("document.querySelector('.auth-actions button[type=button]')===null"),true,'Closed registration must hide the sign-up action')
   assert.deepEqual(await evaluate("[window.fixtureInitialPalette,document.documentElement.dataset.theme,matchMedia('(prefers-color-scheme: dark)').matches]"),['dark','system',true])
   await checkThemes({evaluate,cdp,until})
   await evaluate("window.dispatchEvent(new CustomEvent('remotedesk-appearance',{detail:{accent:'#abcdef',density:'roomy'}}))")

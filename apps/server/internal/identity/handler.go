@@ -26,6 +26,7 @@ type API struct {
 	browserProofs   browserProofStore
 	desktopICE      DesktopICE
 	db              *pgxpool.Pool
+	registration    bool
 	secure          bool
 	origins         map[string]bool
 	authLimit       *rate.Limiter
@@ -39,7 +40,7 @@ type principal struct {
 	Email   string
 }
 
-func New(db *pgxpool.Pool, secure bool, origins []string) *API {
+func New(db *pgxpool.Pool, secure bool, origins []string, registration bool) *API {
 	allowed := make(map[string]bool)
 	for _, o := range origins {
 		if o != "" {
@@ -50,13 +51,17 @@ func New(db *pgxpool.Pool, secure bool, origins []string) *API {
 	if err != nil {
 		panic(err)
 	}
-	return &API{signalWaitSlots: make(chan struct{}, 64), db: db, secure: secure, origins: allowed, authLimit: rate.NewLimiter(rate.Limit(2), 8), claimLimit: rate.NewLimiter(rate.Limit(5), 10), passwordSlots: make(chan struct{}, 2), dummyHash: dummy}
+	return &API{registration: registration, signalWaitSlots: make(chan struct{}, 64), db: db, secure: secure, origins: allowed, authLimit: rate.NewLimiter(rate.Limit(2), 8), claimLimit: rate.NewLimiter(rate.Limit(5), 10), passwordSlots: make(chan struct{}, 2), dummyHash: dummy}
 }
+
+func (a *API) RegistrationEnabled() bool { return a.registration }
 
 func (a *API) Routes(r chi.Router) {
 	r.Group(func(r chi.Router) {
 		r.Use(a.mutationGuard)
-		r.Post("/auth/register", a.register)
+		if a.registration {
+			r.Post("/auth/register", a.register)
+		}
 		r.Post("/auth/login", a.login)
 		r.Post("/auth/logout", a.logout)
 		r.Get("/auth/me", a.me)

@@ -11,8 +11,7 @@ import { join, resolve } from 'node:path'
 if (process.platform !== 'win32') throw new Error('Windows is required')
 const webview = process.argv.includes('--webview')
 const build = process.argv.includes('--packaged') ? 'x86_64-pc-windows-msvc/release' : process.argv.includes('--release') ? 'release' : 'debug'
-const browser = webview ? resolve('target',build,'remotedesk-native.exe') : [
-  process.env.REMOTEDESK_TEST_BROWSER,
+const browser = webview ? resolve('target',build,'remotedesk-native.exe') : process.env.REMOTEDESK_TEST_BROWSER || [
   join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
   join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe'),
 ].find(p => p && existsSync(p))
@@ -53,6 +52,7 @@ try {
     opened = new Promise(resolve => dc.onopen = resolve);
     ack = new Promise(resolve => dc.onmessage = event => resolve(event.data));
   }
+  const fragment = value => value.split('a=ice-ufrag:')[1]?.split(/\\s/)[0];
   async function negotiate(restart) {
     step = restart ? 'restart' : 'offer';
     const gathered = new Promise(resolve => { peer.onicecandidate = event => { if (!event.candidate) resolve(); }; });
@@ -65,7 +65,6 @@ try {
       const response = await fetch(restart?'/restarted':'/answer', {signal, cache:'no-store'});
       if (response.status === 200) {
         const sdp = await response.text();
-        const fragment = value => value.split('a=ice-ufrag:')[1]?.split(/\\s/)[0];
         if (restart && fragment(sdp) === fragment(peer.remoteDescription.sdp)) throw Error('ICE did not restart');
         if (restart) {
           const candidates = sdp.split(/\\r?\\n/).filter(line=>line.startsWith('a=candidate:'));
@@ -96,9 +95,21 @@ try {
       await new Promise(resolve => setTimeout(resolve,100));
     }
     if (${restart}) {
+      // A browser can report connected while still selecting the pre-restart path.
+      const selected = async () => [...(await peer.getStats()).values()].find(s=>s.type==='transport')?.selectedCandidatePairId;
+      const oldPair = await selected();
+      if (!oldPair) throw Error('missing initial ICE pair');
       await negotiate(true);
       step = 'recovery';
-      while ((peer.connectionState !== 'connected' || !['connected','completed'].includes(peer.iceConnectionState)) && !signal.aborted) await new Promise(resolve=>setTimeout(resolve,25));
+      while (!signal.aborted) {
+        const pair = await selected();
+        const path = peer.getReceivers()[0].transport.iceTransport.getSelectedCandidatePair();
+        if (pair && pair !== oldPair && peer.connectionState === 'connected' &&
+            ['connected','completed'].includes(peer.iceConnectionState) &&
+            path?.local.usernameFragment === fragment(peer.localDescription.sdp) &&
+            path?.remote.usernameFragment === fragment(peer.remoteDescription.sdp)) break;
+        await new Promise(resolve=>setTimeout(resolve,50));
+      }
       signal.throwIfAborted();
       dc.send(JSON.stringify({iceGeneration:1}));
       dc.send(JSON.stringify({t:'release'}));
@@ -145,6 +156,15 @@ try {
   peer?.close();
 }
 </script>`
+function hostPort(sdp) {
+  const ports = new Set()
+  for (const line of sdp.split(/\r?\n/)) {
+    const match = /^a=candidate:\S+ 1 udp \d+ \S+ (\d+) typ host\b/i.exec(line)
+    if (match) ports.add(match[1])
+  }
+  assert.ok(ports.size === 1, 'Expected one session port for UDP host candidates')
+  return ports.values().next().value
+}
 async function body(req, limit) {
   let total = 0
   const chunks = []
@@ -203,6 +223,7 @@ try {
             const [offer,initial,restartOffer] = await Promise.all(['offer','answer','restart'].map(name=>readFile(join(dir,name+'.sdp'),'utf8')))
             const candidates = offer.split(/\r?\n/).filter(line=>line.startsWith('a=candidate:')).slice(0,8)
               .map(line=>({candidate:line.slice(2),sdpMid:'0',sdpMLineIndex:0}))
+            assert.ok(hostPort(initial) === hostPort(answer.toString()), 'Agent changed UDP port during host-only restart')
             verifyContract(dir,{scope:'control',directOnly:true,offer,answer:initial,restartOffer,restartAnswer:answer.toString(),candidates})
           }
           res.writeHead(200,{'Content-Type':'text/plain'}).end(answer)

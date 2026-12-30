@@ -12,11 +12,8 @@ use std::{
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use webrtc::{
-    api::APIBuilder,
     media::Sample,
-    peer_connection::{
-        configuration::RTCConfiguration, peer_connection_state::RTCPeerConnectionState,
-    },
+    peer_connection::peer_connection_state::RTCPeerConnectionState,
     rtp_transceiver::{
         RTCRtpTransceiverInit, rtp_transceiver_direction::RTCRtpTransceiverDirection,
     },
@@ -187,15 +184,7 @@ fn fixture(exchange: bool) {
         if exchange {
             super::desktop_audio::register(&mut engine).unwrap();
         }
-        let peer = APIBuilder::new()
-            .with_media_engine(engine)
-            .with_setting_engine(super::desktop_peer::desktop_settings())
-            .build()
-            .new_peer_connection(RTCConfiguration {
-                bundle_policy:
-                    webrtc::peer_connection::policy::bundle_policy::RTCBundlePolicy::MaxBundle,
-                ..Default::default()
-            })
+        let peer = super::desktop_peer::desktop_connection(engine, vec![])
             .await
             .unwrap();
         let gate = Arc::new(Gate::new(Arc::new(AtomicBool::new(false))));

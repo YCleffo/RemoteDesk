@@ -1,4 +1,4 @@
-// Package config validates the local development boundary before opening sockets.
+// Package config validates the selected deployment boundary before opening sockets.
 package config
 
 import (
@@ -10,6 +10,7 @@ import (
 )
 
 type Config struct {
+	Production    bool
 	Addr          string
 	Origins       []string
 	SecureCookies bool
@@ -29,6 +30,24 @@ func validPort(port string) bool {
 	return err == nil && p > 0
 }
 
+// Require canonical ASCII DNS names. Browser origins omit the default :443.
+func dnsName(host string) bool {
+	if len(host) > 253 || !strings.Contains(host, ".") || net.ParseIP(host) != nil {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) < 1 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return host[strings.LastIndexByte(host, '.')+1] >= 'a'
+}
+
 // LocalHost validates the HTTP Host (not a forwarded header).
 // Loopback hostnames and IP literals are the only supported development origins.
 func LocalHost(authority string) bool {
@@ -43,8 +62,20 @@ func LocalHost(authority string) bool {
 }
 func Load(getenv func(string) string) (Config, error) {
 	var c Config
+	if mode := getenv("REMOTEDESK_MODE"); mode != "" {
+		if mode != "production" || getenv("REMOTEDESK_DEV_MODE") != "" || getenv("REMOTEDESK_CONTAINER_DEV") != "" ||
+			getenv("REMOTEDESK_LISTEN") != "" || getenv("REMOTEDESK_ORIGINS") != "" {
+			return c, errors.New("invalid or mixed deployment modes")
+		}
+		origin := getenv("REMOTEDESK_HTTPS_ORIGIN")
+		host, ok := strings.CutPrefix(origin, "https://")
+		if !ok || !dnsName(host) || host == "localhost" || strings.HasSuffix(host, ".localhost") {
+			return c, errors.New("one canonical HTTPS DNS origin required")
+		}
+		return Config{Production: true, Addr: "127.0.0.1:8080", SecureCookies: true, Origins: []string{origin}}, nil
+	}
 	if getenv("REMOTEDESK_DEV_MODE") != "1" {
-		return c, errors.New("production mode is not enabled; explicit local development mode required")
+		return c, errors.New("explicit deployment mode required")
 	}
 	container := getenv("REMOTEDESK_CONTAINER_DEV")
 	if container != "" && container != "1" {

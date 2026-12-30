@@ -8,12 +8,38 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"remotedesk.local/server/internal/identity"
 )
 
 func ready(context.Context) error { return nil }
 func request(method, path string) *http.Request {
 	return httptest.NewRequest(method, "http://127.0.0.1:8080"+path, nil)
 }
+func TestRegistrationPolicy(t *testing.T) {
+	const origin = "https://desk.example.org"
+	for _, tt := range []struct {
+		enabled bool
+		header  string
+		code    int
+	}{{false, "disabled", 404}, {true, "enabled", 415}} {
+		h := New(identity.New(nil, true, []string{origin}, tt.enabled), ready)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, request("GET", "/api/v1/status"))
+		if w.Header().Get("X-RemoteDesk-Registration") != tt.header {
+			t.Fatal("registration header mismatch")
+		}
+		w = httptest.NewRecorder()
+		req := request("POST", "/api/v1/auth/register")
+		req.Header.Set("Origin", origin)
+		req.Header.Set("X-RemoteDesk-Request", "1")
+		h.ServeHTTP(w, req)
+		if w.Code != tt.code {
+			t.Fatalf("registration route returned %d", w.Code)
+		}
+	}
+}
+
 func TestHealth(t *testing.T) {
 	w := httptest.NewRecorder()
 	New(nil, nil).ServeHTTP(w, request("GET", "/healthz"))

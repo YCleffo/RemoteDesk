@@ -80,6 +80,11 @@ func New(ident *identity.API, ready func(context.Context) error) http.Handler {
 				writeJSON(w, 503, map[string]string{"status": "unavailable"})
 				return
 			}
+			if ident != nil && ident.RegistrationEnabled() {
+				w.Header().Set("X-RemoteDesk-Registration", "enabled")
+			} else {
+				w.Header().Set("X-RemoteDesk-Registration", "disabled")
+			}
 			stage := "identity"
 			if ident != nil {
 				stage = "desktop"

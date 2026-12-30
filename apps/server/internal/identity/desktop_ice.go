@@ -64,6 +64,18 @@ func ParseDesktopICE(stun, turn, secret string) (DesktopICE, error) {
 	return cfg, nil
 }
 
+func agentRelay(endpoint string) bool {
+	return strings.HasPrefix(endpoint, "turn:") && !strings.HasSuffix(endpoint, "?transport=tcp")
+}
+func (c DesktopICE) SupportsAgentRelay() bool {
+	for _, endpoint := range c.turn {
+		if agentRelay(endpoint) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *API) ConfigureDesktopICE(ice DesktopICE) { a.desktopICE = ice }
 
 func (c DesktopICE) forSession(directOnly bool) DesktopICE {
@@ -84,7 +96,7 @@ func (c DesktopICE) servers(id string, agent bool, expires time.Time) []iceServe
 		// The pinned Windows ICE implementation gathers TURN allocations over IPv4 UDP only.
 		urls = make([]string, 0, len(c.turn))
 		for _, endpoint := range c.turn {
-			if strings.HasPrefix(endpoint, "turn:") && !strings.HasSuffix(endpoint, "?transport=tcp") {
+			if agentRelay(endpoint) {
 				urls = append(urls, endpoint)
 			}
 		}

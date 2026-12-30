@@ -217,6 +217,17 @@ export function startDesktop(deviceId: string, scope: Scope, route: Route, hooks
       if (pc.connectionState !== 'connected') disconnected()
     }
     let latestCandidates: SignalCandidate[] = []
+    function restartPairReady() {
+      // "connected" can still refer to the previous generation. Use the
+      // bundled video transport without blocking lease renewals on getStats().
+      const ice = tx.receiver.transport?.iceTransport
+      if (!ice?.getSelectedCandidatePair) return true
+      const pair = ice.getSelectedCandidatePair()
+      if (!pair) return false
+      // Some browsers omit one or both fragments from selected candidates.
+      return (!pair.local.usernameFragment || pair.local.usernameFragment === fragment) &&
+        (!pair.remote.usernameFragment || pair.remote.usernameFragment === iceFragment(pc.remoteDescription?.sdp))
+    }
     async function restartIce() {
       const nextOffer = await pc.createOffer({ iceRestart: true })
       signal.throwIfAborted()
@@ -300,7 +311,8 @@ export function startDesktop(deviceId: string, scope: Scope, route: Route, hooks
       }
       signal.throwIfAborted()
       const iceReady = !generation || ['connected', 'completed'].includes(pc.iceConnectionState)
-      const ready = reply.phase === 'active' && answered === generation && pc.connectionState === 'connected' && iceReady
+      const ready = reply.phase === 'active' && answered === generation && pc.connectionState === 'connected' && iceReady &&
+        (restartUntil === undefined || restartPairReady())
       if (ready) {
         if (restartUntil !== undefined) {
           if (performance.now() >= restartUntil) throw new Error('peer_unreachable')

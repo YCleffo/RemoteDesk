@@ -1,0 +1,14 @@
+[Unit]
+Description=RemoteDesk public readiness probe
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+EnvironmentFile=/etc/remotedesk/runtime.env
+ExecStart=/usr/bin/bash /opt/remotedesk/current/ops/probe.sh
+TimeoutStartSec=50
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

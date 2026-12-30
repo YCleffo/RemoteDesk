@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import { parseStatus, type ServerStatus } from './status'
 
 export const useStatusStore = defineStore('status', {
-  state: () => ({ status: null as ServerStatus | null, loading: false }),
+  state: () => ({ status: null as ServerStatus | null, registrationEnabled: false, loading: false }),
   actions: {
     async refresh() {
       if (this.loading) return
@@ -14,7 +14,9 @@ export const useStatusStore = defineStore('status', {
         })
         if (!response.ok) throw new Error('HTTP ' + response.status)
         this.status = parseStatus(await response.json())
+        this.registrationEnabled = response.headers.get('X-RemoteDesk-Registration') === 'enabled'
       } catch {
+        this.registrationEnabled = false
         this.status = null
       } finally {
         this.loading = false

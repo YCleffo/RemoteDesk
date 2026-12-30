@@ -8,14 +8,15 @@
     "check": "vue-tsc --noEmit",
     "test": "node --test ../../tests/pwa.test.mjs && vitest run",
     "build": "vue-tsc --noEmit && vite build",
-    "check:release": "node scripts/check-release.mjs"
+    "check:release": "node scripts/check-release.mjs",
+    "package:linux": "node ../../scripts/package-linux.mjs"
   },
   "engines": {
     "node": ">=24"
   },
   "dependencies": {
     "@noble/hashes": "2.5.1",
-    "fflate": "0.8.2",
+    "fflate": "0.8.4",
     "pinia": "3.0.4",
     "vue": "3.5.47"
   },

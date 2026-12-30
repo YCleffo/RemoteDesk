@@ -3,6 +3,12 @@
 .env.*
 !.env.example
 override.env
+runtime.env
+turnserver.conf
+db-password
+turn-secret
+pgpass
+*.age
 *.key
 *.key.pem
 *-key.pem

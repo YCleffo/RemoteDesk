@@ -1,0 +1,37 @@
+[Unit]
+Description=RemoteDesk API
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=exec
+DynamicUser=yes
+EnvironmentFile=/etc/remotedesk/runtime.env
+Environment=PGUSER=remotedesk_app
+LoadCredential=db-password:/etc/remotedesk/app/db-password
+LoadCredential=turn-secret:/etc/remotedesk/app/turn-secret
+ExecStart=/opt/remotedesk/current/server
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=10s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+UMask=0077
+LimitCORE=0
+TasksMax=128
+MemoryMax=384M
+LimitNOFILE=2048
+
+[Install]
+WantedBy=multi-user.target

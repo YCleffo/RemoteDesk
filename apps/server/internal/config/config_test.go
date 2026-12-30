@@ -2,6 +2,29 @@ package config
 
 import "testing"
 
+func TestProduction(t *testing.T) {
+	const origin = "https://desk.example.org"
+	env := map[string]string{"REMOTEDESK_MODE": "production", "REMOTEDESK_HTTPS_ORIGIN": origin}
+	read := func(key string) string { return env[key] }
+	cfg, err := Load(read)
+	if err != nil || !cfg.Production || cfg.Addr != "127.0.0.1:8080" || !cfg.SecureCookies || len(cfg.Origins) != 1 || cfg.Origins[0] != origin {
+		t.Fatal("unexpected production boundary")
+	}
+	for _, key := range []string{"REMOTEDESK_DEV_MODE", "REMOTEDESK_CONTAINER_DEV", "REMOTEDESK_LISTEN", "REMOTEDESK_ORIGINS"} {
+		env[key] = "1"
+		if _, err = Load(read); err == nil {
+			t.Error("mixed configuration", key)
+		}
+		delete(env, key)
+	}
+	for _, bad := range []string{"", "https://localhost", "https://127.0.0.1", "https://[::1]", "https://a.localhost", "https://a..org", "https://*.example.org", "https://-desk.example.org", origin + ":443", origin + "/", origin + "?x", origin + "#", "https://user@desk.example.org", "http://desk.example.org"} {
+		env["REMOTEDESK_HTTPS_ORIGIN"] = bad
+		if _, err = Load(read); err == nil {
+			t.Error("accepted", bad)
+		}
+	}
+}
+
 func TestLoad(t *testing.T) {
 	for _, tt := range []struct {
 		name  string

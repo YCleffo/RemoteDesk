@@ -15,7 +15,8 @@ class FakePeer {
     onmessage: undefined as ((message: { data: string }) => void) | undefined,
   }
   createDataChannel = vi.fn(() => this.input)
-  addTransceiver = vi.fn(() => ({ setCodecPreferences: vi.fn() }))
+  receiver: { transport?: { iceTransport: { getSelectedCandidatePair: () => RTCIceCandidatePair | null } } } = {}
+  addTransceiver = vi.fn(() => ({ receiver: this.receiver, setCodecPreferences: vi.fn() }))
   createOffer = vi.fn(async (options?: RTCOfferOptions) => ({ type: 'offer' as const, sdp: options?.iceRestart ? 'new-offer' : 'test-offer' }))
   config: RTCConfiguration = {}
   setConfiguration = vi.fn((config: RTCConfiguration) => { this.config = config })
@@ -61,7 +62,7 @@ function run(scope: Scope = 'view', restartCapable = false, lostCreation = false
         if (loseReply) { loseReply = false; throw new TypeError('connection lost') }
       }
       return Response.json({ id: sessionId, scope: replyScope, phase: recovery ? 'recovering' : 'active',
-        restartCapable, iceGeneration: generation, answer: !generation ? 'test-answer' : recovery && !iceServers.length ? undefined : 'new-answer', leaseMs: 6000 })
+        restartCapable, iceGeneration: generation, answer: !generation ? 'test-answer' : recovery && !iceServers.length ? undefined : 'a=ice-ufrag:answer2', leaseMs: 6000 })
     }
     throw new Error('Unexpected test request: ' + url)
   })
@@ -119,7 +120,7 @@ it('restarts the same peer after a host outage and retries the same offer before
   peer.iceConnectionState = 'checking'
   session.recovering(false)
   await vi.advanceTimersByTimeAsync(350)
-  expect(peer.remoteDescription?.sdp).toBe('new-answer')
+  expect(peer.remoteDescription?.sdp).toBe('a=ice-ufrag:answer2')
   expect(session.hooks.phase).toHaveBeenLastCalledWith('recovering')
   expect(peer.input.send).toHaveBeenCalledTimes(1)
   peer.iceConnectionState = 'connected'
@@ -132,6 +133,34 @@ it('restarts the same peer after a host outage and retries the same offer before
   await vi.advanceTimersByTimeAsync(800)
   expect(await session.outcome).toMatchObject({ message: 'invalid_session' })
   expect(peer.close).toHaveBeenCalledOnce()
+})
+
+it('keeps input suspended while connected refers to the old ICE pair', async () => {
+  const session = run('control', true)
+  await vi.advanceTimersByTimeAsync(0)
+  const peer = FakePeer.last
+  peer.createOffer.mockResolvedValue({ type: 'offer', sdp: 'a=ice-ufrag:offer2' })
+  const selected = vi.fn<() => RTCIceCandidatePair | null>().mockReturnValue(null)
+  peer.receiver.transport = { iceTransport: { getSelectedCandidatePair: selected } }
+  session.recovering(true)
+  await vi.advanceTimersByTimeAsync(2300)
+  session.recovering(false)
+  const pair = (local: string, remote: string) => ({
+    local: { usernameFragment: local }, remote: { usernameFragment: remote },
+  } as RTCIceCandidatePair)
+  for (const stale of [null, pair('offer1', 'answer2'), pair('offer2', 'answer1')]) {
+    selected.mockReturnValue(stale)
+    await vi.advanceTimersByTimeAsync(350)
+    session.send({ t: 'text', text: 'stale' })
+    expect(session.hooks.phase).toHaveBeenLastCalledWith('recovering')
+    expect(peer.input.send).toHaveBeenCalledTimes(1)
+  }
+  selected.mockReturnValue(pair('offer2', 'answer2'))
+  await vi.advanceTimersByTimeAsync(350)
+  expect(peer.input.send).toHaveBeenLastCalledWith('{"iceGeneration":1}')
+  expect(session.hooks.phase).toHaveBeenLastCalledWith('active')
+  session.close()
+  await session.outcome
 })
 
 it('does not renegotiate a short disconnect or resume a revoked restart', async () => {

@@ -1,0 +1,21 @@
+[Unit]
+Description=Encrypted RemoteDesk PostgreSQL export
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=remotedesk-backup
+StateDirectoryMode=0700
+EnvironmentFile=/etc/remotedesk/runtime.env
+Environment=PGUSER=remotedesk_backup
+Environment=AGE_RECIPIENTS=/etc/remotedesk/backup-recipients
+LoadCredential=pgpass:/etc/remotedesk/backup/pgpass
+Environment=PGPASSFILE=%d/pgpass
+ExecStart=/usr/bin/bash /opt/remotedesk/current/ops/backup.sh ${STATE_DIRECTORY}
+TimeoutStartSec=30min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+LimitCORE=0

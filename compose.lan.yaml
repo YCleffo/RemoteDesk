@@ -8,7 +8,7 @@ services:
       REMOTEDESK_TURN_SECRET: ${REMOTEDESK_TURN_SECRET:-}
     ports: !reset []
   web:
-    image: nginx:1.28-alpine
+    image: nginx:1.28-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
     restart: unless-stopped
     environment:
       REMOTEDESK_HTTPS_ORIGIN: ${REMOTEDESK_HTTPS_ORIGIN:?Set the trusted LAN HTTPS origin}

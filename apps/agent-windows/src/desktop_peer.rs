@@ -8,6 +8,7 @@ use crate::{
 };
 use serde_json::json;
 use std::{
+    net::{Ipv4Addr, Ipv6Addr, UdpSocket},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -25,6 +26,7 @@ use webrtc::{
         setting_engine::SettingEngine,
     },
     data_channel::RTCDataChannel,
+    ice::udp_network::{EphemeralUDP, UDPNetwork},
     ice_transport::{ice_candidate::RTCIceCandidateInit, ice_server::RTCIceServer},
     media::Sample,
     peer_connection::{
@@ -278,14 +280,39 @@ pub(crate) fn only_desktop_offer(offer: &str, scope: Scope, audio: bool) -> bool
     media.next().is_none()
 }
 
-pub(crate) fn desktop_settings() -> SettingEngine {
+pub(crate) async fn desktop_connection(
+    engine: MediaEngine,
+    ice_servers: Vec<RTCIceServer>,
+) -> Result<RTCPeerConnection, &'static str> {
     let mut settings = SettingEngine::default();
+    // Edge can keep checking the old path when both endpoints change ports.
+    // Reuse one OS-selected port across host gathers for this peer only. ICE
+    // still binds each interface separately and rotates credentials on restart.
+    // STUN gathering also binds wildcard sockets and needs its own free ports.
+    if ice_servers.is_empty()
+        && let Ok(addr) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .or_else(|_| UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)))
+            .and_then(|socket| socket.local_addr())
+        && let Ok(range) = EphemeralUDP::new(addr.port(), addr.port())
+    {
+        settings.set_udp_network(UDPNetwork::Ephemeral(range));
+    }
     settings.set_ice_timeouts(
         Some(Duration::from_secs(2)),
         Some(Duration::from_secs(7)),
         Some(Duration::from_millis(700)),
     );
-    settings
+    APIBuilder::new()
+        .with_media_engine(engine)
+        .with_setting_engine(settings)
+        .build()
+        .new_peer_connection(RTCConfiguration {
+            bundle_policy: RTCBundlePolicy::MaxBundle,
+            ice_servers,
+            ..Default::default()
+        })
+        .await
+        .map_err(|_| "cannot create desktop peer")
 }
 
 pub fn serve(
@@ -340,25 +367,16 @@ pub fn serve(
         if req.audio {
             desktop_audio::register(&mut engine)?;
         }
-        let peer = APIBuilder::new()
-            .with_media_engine(engine)
-            .with_setting_engine(desktop_settings())
-            .build()
-            .new_peer_connection(RTCConfiguration {
-                bundle_policy: RTCBundlePolicy::MaxBundle,
-                ice_servers: ice
-                    .ice_servers
-                    .into_iter()
-                    .map(|s| RTCIceServer {
-                        urls: s.urls,
-                        username: s.username,
-                        credential: s.credential,
-                    })
-                    .collect(),
-                ..Default::default()
+        let servers = ice
+            .ice_servers
+            .into_iter()
+            .map(|s| RTCIceServer {
+                urls: s.urls,
+                username: s.username,
+                credential: s.credential,
             })
-            .await
-            .map_err(|_| "cannot create desktop peer")?;
+            .collect();
+        let peer = desktop_connection(engine, servers).await?;
         let gate = Arc::new(Gate::new(cancel));
         let result = transport(&peer, api, req, offer, &path, codec, display, gate.clone()).await;
         gate.stop();

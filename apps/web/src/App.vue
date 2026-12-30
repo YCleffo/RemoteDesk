@@ -23,6 +23,9 @@ const status = useStatusStore()
 const email = ref('')
 const password = ref('')
 const register = ref(false)
+watch(() => status.registrationEnabled, (enabled) => {
+  if (!enabled && register.value) { register.value = false; password.value = '' }
+})
 const submitting = ref(false)
 const main = ref<HTMLElement | null>(null)
 const profile = ref<HTMLDialogElement | null>(null)
@@ -238,7 +241,7 @@ function active(expiresAt: string) { return Date.parse(expiresAt) > now.value }
           <label>Пароль<input v-model="password" type="password" :autocomplete="register ? 'new-password' : 'current-password'" required :minlength="register ? 12 : 1"></label>
           <div class="auth-actions">
             <button type="submit" class="primary" :disabled="!canAuthenticate">{{ submitting ? (register ? 'Создаём…' : 'Входим…') : (register ? 'Создать аккаунт' : 'Войти') }}</button>
-            <button type="button" :disabled="submitting" @click="register = !register; password = ''">{{ register ? 'Ко входу' : 'Регистрация' }}</button>
+            <button v-if="status.registrationEnabled" type="button" :disabled="submitting" @click="register = !register; password = ''">{{ register ? 'Ко входу' : 'Регистрация' }}</button>
           </div>
         </form>
       </section>
