@@ -93,6 +93,9 @@ const sums = readdirSync(stage, { recursive: true }).sort().flatMap(file => {
 })
 writeFileSync(join(stage, 'SHA256SUMS'), sums.join(''))
 const archive = stage + '.tar.gz'
-run('tar', ['-czf', archive, '-C', stage, '.'])
+// Windows ignores POSIX execute bits and its tar can ship server as 0666.
+run(process.platform === 'win32' ? 'python' : 'python3', [
+  '-I', join(root, 'scripts/archive-linux.py'), stage, archive,
+])
 writeFileSync(archive + '.sha256', digest(archive) + '  ' + archive.slice(output.length + 1) + '\n')
 console.log(archive)

@@ -15,8 +15,12 @@ cleanup() {
 trap cleanup EXIT
 archives=(target/packages/RemoteDesk-linux-amd64-"$GITHUB_SHA"-*.tar.gz)
 [[ ${#archives[@]} == 1 && -s ${archives[0]} ]]
-tar -xzf "${archives[0]}" -C "$tmp"
+mkdir "$tmp/release"
+tar --same-permissions -xzf "${archives[0]}" -C "$tmp/release"
+tmp="$tmp/release"
 cd "$tmp"
+[[ $(stat -c %a server) == 755 && $(stat -c %a web/index.html) == 644 ]]
+[[ -z $(find . -perm /022 -print -quit) ]]
 sha256sum --check --quiet SHA256SUMS
 jq -e --arg ref "$GITHUB_SHA" '.commit==$ref and .candidate==false' build.json >/dev/null
 ops=$tmp/ops
@@ -126,7 +130,8 @@ alert() {
     SSL_CERT_FILE="$tmp/fullchain.pem" python3 -I "$ops/alert.py" remotedesk-probe
 }
 alert incident
-if alert redirect; then exit 1; fi
+if alert redirect 2>/dev/null; then exit 1; fi
+echo "ALERT_HTTPS_PASS delivered locally, rejected redirect"
 rm -f app/webhook-url
 
 # Small read-only workload through Nginx, the API pool and PostgreSQL.
