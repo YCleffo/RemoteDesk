@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+# Manual checks fail on the first error. Confirm a scheduled failure before
+# systemd triggers OnFailure. Each invocation can make seven 6s requests.
+if [[ $# == 1 && $1 == --scheduled ]]; then
+    if bash "$0"; then exit 0; fi
+    sleep 5
+    exec bash "$0"
+fi
 origin=${REMOTEDESK_HTTPS_ORIGIN:?}
 [[ $origin =~ ^https://[a-z0-9.-]+$ ]]
 routing=()

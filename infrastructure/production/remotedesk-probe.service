@@ -1,4 +1,5 @@
 [Unit]
+OnFailure=remotedesk-alert@%p.service
 Description=RemoteDesk public readiness probe
 After=network-online.target
 
@@ -6,8 +7,8 @@ After=network-online.target
 Type=oneshot
 DynamicUser=yes
 EnvironmentFile=/etc/remotedesk/runtime.env
-ExecStart=/usr/bin/bash /opt/remotedesk/current/ops/probe.sh
-TimeoutStartSec=50
+ExecStart=/usr/bin/bash /opt/remotedesk/current/ops/probe.sh --scheduled
+TimeoutStartSec=100
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

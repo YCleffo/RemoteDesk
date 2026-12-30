@@ -1,0 +1,18 @@
+[Unit]
+Description=Report RemoteDesk failure for %i
+ConditionPathExists=/etc/remotedesk/alerts/webhook-url
+StartLimitIntervalSec=15min
+StartLimitBurst=1
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+LoadCredential=webhook-url:/etc/remotedesk/alerts/webhook-url
+ExecStart=/usr/bin/python3 -I /etc/remotedesk/alerts/alert.py %i
+TimeoutStartSec=15s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+LimitCORE=0

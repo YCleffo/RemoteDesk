@@ -179,5 +179,13 @@ jobs:
       - run: docker compose -f infrastructure/network/compose.yaml -p remotedesk-net-ci config -q
       - run: docker compose -f infrastructure/network/compose.yaml -p remotedesk-net-ci up -d turn
       - run: docker compose -f infrastructure/network/compose.yaml -p remotedesk-net-ci run --build --rm probe
+      - name: Verify direct ICE during a relay outage and restore TURN on the production TLS port
+        run: |
+          lab=(docker compose -f infrastructure/network/compose.yaml -p remotedesk-net-ci)
+          "${lab[@]}" stop -t 5 turn
+          "${lab[@]}" run --rm -e TURN_TEST_OUTAGE=1 probe
+          export TURN_TLS_PORT=5349
+          "${lab[@]}" up -d --no-deps turn
+          "${lab[@]}" run --rm probe
       - if: always()
         run: docker compose -f infrastructure/network/compose.yaml -p remotedesk-net-ci down -v --remove-orphans --rmi local

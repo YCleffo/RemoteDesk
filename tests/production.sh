@@ -26,7 +26,10 @@ openssl req -nodes -newkey rsa:2048 -x509 -days 1 -subj /CN=desk.example.org \
     -keyout privkey.pem -out fullchain.pem 2>/dev/null
 export PGPORT=25432 PGDATABASE=remotedesk PGHOST="$tmp"
 initdb -D db --auth-local=trust --auth-host=scram-sha-256 --no-sync >/dev/null
-pg_ctl -D db -o "-k $tmp -p $PGPORT -h 127.0.0.1 -c ssl=on -c ssl_cert_file=$tmp/fullchain.pem -c ssl_key_file=$tmp/privkey.pem" -l pg.log -w start
+start_db() {
+    pg_ctl -D db -o "-k $tmp -p $PGPORT -h 127.0.0.1 -c ssl=on -c ssl_cert_file=$tmp/fullchain.pem -c ssl_key_file=$tmp/privkey.pem" -l pg.log -w start
+}
+start_db
 createdb remotedesk
 psql -X -q -f "$ops/roles.sql"
 createdb -O remotedesk_owner remotedesk_restore_ci
@@ -53,14 +56,32 @@ printf '{"email":"fixture@example.test","password":"%s"}' "$(openssl rand -hex 2
 export PGUSER=remotedesk_app CREDENTIALS_DIRECTORY="$tmp/app"
 if ./server migrate; then exit 1; fi
 if timeout 8 env PGSSLMODE=disable ./server 2>/dev/null; then exit 1; else [[ $? == 1 ]]; fi
-./server >server.log 2>&1 &
-pid=$!
-for attempt in {1..30}; do
-    if ./server healthcheck 2>/dev/null; then break; fi
-    kill -0 "$pid"
-    sleep 1
-done
-./server healthcheck
+# Keep the last working installation available across an atomic switch.
+mkdir -p releases/good releases/incomplete/web
+ln -s "$tmp/web" releases/good/web
+ln WEB-NOTICES.txt releases/good/
+ln server releases/good/
+ln server releases/incomplete/
+activate() {
+    ln -s "releases/$1" next
+    mv -Tf next current
+    ./current/server >server.log 2>&1 &
+    pid=$!
+    for attempt in {1..30}; do
+        if ./current/server healthcheck 2>/dev/null; then return 0; fi
+        kill -0 "$pid"
+        sleep 1
+    done
+    return 1
+}
+stop_api() {
+    kill -TERM "$pid"
+    wait "$pid"
+    unset pid
+}
+activate good
+sed "s|/opt/remotedesk/current/server|$tmp/server|" "$ops/remotedesk.service" > remotedesk.service
+systemd-analyze verify "$tmp/remotedesk.service" "$ops"/remotedesk-*.{timer,service}
 cat > nginx.conf <<EOF
 user $(id -un) $(id -gn);
 pid $tmp/nginx.pid;
@@ -68,8 +89,21 @@ error_log $tmp/nginx-errors.log;
 events {}
 http {
     include /etc/nginx/mime.types;
+    # Simulated operator receiver, local to this runner. No real messages.
+    server {
+        listen 127.0.0.1:18443 ssl;
+        ssl_certificate $tmp/fullchain.pem;
+        ssl_certificate_key $tmp/privkey.pem;
+        access_log off;
+        location = /incident {
+            if (\$request_method != POST) { return 405; }
+            if (\$content_type != application/json) { return 415; }
+            return 204;
+        }
+        location = /redirect { return 307 /incident; }
+    }
 EOF
-sed -e "s|/opt/remotedesk/current|$tmp|g;s|/etc/remotedesk/tls|$tmp|g;s|/var/log/nginx|$tmp|g;s|listen 443|listen 127.0.0.1:443|" "$ops/nginx.conf" >> nginx.conf
+sed -e "s|/opt/remotedesk/current|$tmp/current|g;s|/etc/remotedesk/tls|$tmp|g;s|/var/log/nginx|$tmp|g;s|listen 443|listen 127.0.0.1:443|" "$ops/nginx.conf" >> nginx.conf
 echo '}' >> nginx.conf
 sudo nginx -t -p "$tmp" -c "$tmp/nginx.conf"
 sudo nginx -p "$tmp" -c "$tmp/nginx.conf"
@@ -86,6 +120,51 @@ post() {
 [[ $(post login "$REMOTEDESK_HTTPS_ORIGIN") == 200 ]]
 grep -Eqi '^set-cookie: .*HttpOnly; Secure; SameSite=Strict' headers
 rm -f headers login
+# Use only a loopback TLS receiver. Refuse redirects even within that origin.
+alert() {
+    printf 'https://127.0.0.1:18443/%s\n' "$1" > app/webhook-url
+    SSL_CERT_FILE="$tmp/fullchain.pem" python3 -I "$ops/alert.py" remotedesk-probe
+}
+alert incident
+if alert redirect; then exit 1; fi
+rm -f app/webhook-url
+
+# Small read-only workload through Nginx, the API pool and PostgreSQL.
+status() {
+    curl -q -sS --max-time 5 --noproxy '*' --resolve desk.example.org:443:127.0.0.1 \
+        -o /dev/null -w "$1" "$REMOTEDESK_HTTPS_ORIGIN/api/v1/status"
+}
+export LC_ALL=C
+sleep 1
+for batch in {1..4}; do
+    requests=()
+    for worker in {1..8}; do
+        status '%{http_code} %{time_total}\n' > "sample-$batch-$worker" &
+        requests+=("$!")
+    done
+    for request in "${requests[@]}"; do wait "$request"; done
+done
+sort -nk2 sample-* | awk '
+    $1 != 200 || NF != 2 {bad=1}
+    NR == 31 {p95=$2}
+    END {if (bad || NR != 32) exit 1; printf "HTTPS_STATUS_PASS requests=32 concurrency=8 p95_ms=%.1f\n", p95*1000}'
+sleep 1
+pg_ctl -D db -m fast -w stop
+[[ $(status '%{http_code}') == 503 ]]
+if ./server healthcheck; then exit 1; fi
+start_db
+./server healthcheck
+bash "$ops/probe.sh" --loopback
+echo "POSTGRES_RECOVERY_PASS"
+
+stop_api
+activate incomplete
+if bash "$ops/probe.sh" --loopback; then exit 1; fi
+stop_api
+activate good
+bash "$ops/probe.sh" --loopback
+echo "RELEASE_ROLLBACK_PASS"
+
 export PGPASSFILE="$tmp/pgpass" AGE_IDENTITY="$tmp/identity" AGE_RECIPIENTS="$tmp/recipients"
 age-keygen -o "$AGE_IDENTITY" 2>/dev/null
 age-keygen -y "$AGE_IDENTITY" > "$AGE_RECIPIENTS"

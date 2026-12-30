@@ -1,4 +1,5 @@
 [Unit]
+OnFailure=remotedesk-alert@%p.service
 Description=RemoteDesk API
 After=network-online.target
 Wants=network-online.target

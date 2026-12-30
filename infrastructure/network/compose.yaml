@@ -31,7 +31,7 @@ services:
       - "--realm=remotedesk.test"
       - "--use-auth-secret"
       - "--static-auth-secret=${TURN_TEST_SECRET:?Generated per test}"
-      - "--tls-listening-port=443"
+      - "--tls-listening-port=${TURN_TLS_PORT:-443}"
       - "--cert=/keys/turn.crt"
       - "--pkey=/keys/turn.key"
       - "--min-port=49160"
@@ -53,6 +53,7 @@ services:
       target: netprobe
     environment:
       TURN_TEST_SECRET: ${TURN_TEST_SECRET:?Generated per test}
+      TURN_TLS_PORT: "${TURN_TLS_PORT:-443}"
       SSL_CERT_FILE: /ca/ca.crt
     volumes:
       - turn_ca:/ca:ro

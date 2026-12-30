@@ -75,7 +75,7 @@ mkdirSync(join(stage, 'ops'))
 for (const file of [
   'nginx.conf', 'runtime.env.example', 'turnserver.conf.template', 'render-turn.py',
   'roles.sql', 'privileges.sql', 'backup.sh', 'restore.sh', 'probe.sh',
-  'remotedesk.service', 'remotedesk-probe.service', 'remotedesk-probe.timer',
+  'alert.py', 'remotedesk-alert@.service', 'remotedesk.service', 'remotedesk-probe.service', 'remotedesk-probe.timer',
   'remotedesk-backup.service', 'remotedesk-backup.timer',
 ]) {
   const source = join(root, 'infrastructure/production', file)

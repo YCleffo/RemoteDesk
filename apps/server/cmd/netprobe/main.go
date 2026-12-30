@@ -25,10 +25,26 @@ func run() error {
 	if len(secret) < 32 {
 		return fmt.Errorf("isolated TURN test secret required")
 	}
+	tlsPort := os.Getenv("TURN_TLS_PORT")
+	if tlsPort != "443" && tlsPort != "5349" {
+		return fmt.Errorf("expected isolated TLS port 443 or 5349")
+	}
+	if os.Getenv("TURN_TEST_OUTAGE") == "1" {
+		user, password := network.TurnCredential(secret, "outage", time.Now().Add(2*time.Minute))
+		cfg := webrtc.Configuration{
+			ICETransportPolicy: webrtc.ICETransportPolicyRelay,
+			ICEServers:         []webrtc.ICEServer{{URLs: []string{"turn:turn:3478?transport=udp"}, Username: user, Credential: password}},
+		}
+		if err := network.RequireNoRelay(ctx, cfg); err != nil {
+			return fmt.Errorf("relay outage: %w", err)
+		}
+		fmt.Println("TURN_OUTAGE_PASS no relay allocation while offline")
+		return nil
+	}
 	for _, test := range []struct{ name, url string }{
 		{"udp", "turn:turn:3478?transport=udp"},
 		{"tcp", "turn:turn:3478?transport=tcp"},
-		{"tls443", "turns:turn:443?transport=tcp"},
+		{"tls" + tlsPort, "turns:turn:" + tlsPort + "?transport=tcp"},
 	} {
 		config := func(label string) webrtc.Configuration {
 			user, password := network.TurnCredential(secret, label, time.Now().Add(2*time.Minute))
@@ -49,7 +65,7 @@ func run() error {
 	}{
 		{"wrong_password", "turn:turn:3478?transport=udp", false, true},
 		{"expired", "turn:turn:3478?transport=udp", true, false},
-		{"wrong_hostname", "turns:turn-invalid:443?transport=tcp", false, false},
+		{"wrong_hostname", "turns:turn-invalid:" + tlsPort + "?transport=tcp", false, false},
 	} {
 		expiry := time.Now().Add(2 * time.Minute)
 		if test.expired {

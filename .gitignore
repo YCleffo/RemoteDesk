@@ -7,6 +7,7 @@ runtime.env
 turnserver.conf
 db-password
 turn-secret
+webhook-url
 pgpass
 *.age
 *.key
