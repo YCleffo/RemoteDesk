@@ -1,0 +1,170 @@
+# Only for an unpacked Linux release. Start with ops/docker.sh on the VPS.
+name: remotedesk-production
+
+x-service: &service
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: local
+    options: {max-size: "5m", max-file: "3"}
+  pids_limit: 128
+
+x-api: &api
+  image: remotedesk-api:${RD_RELEASE:?Missing release}
+  pull_policy: never
+  user: "65532:65532"
+  read_only: true
+  cap_drop: [ALL]
+  networks: [private]
+  mem_limit: 384m
+  cpus: 2.0
+
+x-postgres: &postgres postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+x-db-env: &db-env
+  PGHOST: db
+  PGPORT: "5432"
+  PGDATABASE: remotedesk
+  PGSSLMODE: verify-full
+  PGSSLROOTCERT: /run/pg-ca.pem
+
+x-runtime: &runtime
+  <<: *db-env
+  REMOTEDESK_MODE: production
+  REMOTEDESK_HTTPS_ORIGIN: https://${RD_SITE:?Missing site}
+  CREDENTIALS_DIRECTORY: /run/credentials
+  GOMEMLIMIT: 300MiB
+
+services:
+  db:
+    <<: *service
+    image: *postgres
+    networks: [private]
+    mem_limit: 768m
+    cpus: 2.0
+    shm_size: 128m
+    stop_grace_period: 60s
+    environment:
+      POSTGRES_DB: remotedesk
+      POSTGRES_PASSWORD_FILE: /run/db/admin
+      POSTGRES_INITDB_ARGS: --auth-local=peer --auth-host=scram-sha-256
+    command: [postgres, -c, ssl=on, -c, ssl_cert_file=/run/db/server.crt,
+              -c, ssl_key_file=/run/db/server.key, -c, hba_file=/run/rd-hba.conf,
+              -c, password_encryption=scram-sha-256]
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - /etc/remotedesk-docker/db:/run/db:ro
+      - ./pg_hba.conf:/run/rd-hba.conf:ro
+      - ./roles.sql:/docker-entrypoint-initdb.d/10-roles.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "remotedesk_app", "-d", "remotedesk"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 20s
+
+  api:
+    <<: [*service, *api]
+    build:
+      context: ..
+      dockerfile_inline: |
+        FROM scratch
+        COPY --chmod=0555 server /server
+        ENTRYPOINT ["/server"]
+    environment:
+      <<: *runtime
+      PGUSER: remotedesk_app
+      REMOTEDESK_RELAY_INTERFACE: host:${RD_INTERFACE:?Missing uplink}
+      REMOTEDESK_RELAY_MBPS: "${RD_MBPS:?Missing capacity}"
+      REMOTEDESK_STUN_URLS: stun:${RD_TURN:?Missing TURN host}:3478
+      REMOTEDESK_TURN_URLS: turn:${RD_TURN}:3478?transport=udp,turn:${RD_TURN}:3478?transport=tcp,turns:${RD_TURN}:5349?transport=tcp
+    volumes:
+      - /etc/remotedesk-docker/app:/run/credentials:ro
+      - type: bind
+        source: /sys/class/net/${RD_INTERFACE}/statistics
+        target: /run/relay/${RD_INTERFACE}
+        read_only: true
+        bind: {create_host_path: false}
+      - /etc/remotedesk-docker/pg-ca.pem:/run/pg-ca.pem:ro
+    depends_on:
+      db: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "/server", "healthcheck"]
+      interval: 5s
+      timeout: 4s
+      retries: 6
+      start_period: 10s
+
+  # Share loopback only. The host talks to the web server via a Unix socket.
+  web:
+    <<: *service
+    image: nginx:1.28-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
+    network_mode: service:api
+    depends_on:
+      api: {condition: service_healthy, restart: true}
+    user: "65530:33"
+    entrypoint: [nginx, -g, "daemon off;"]
+    read_only: true
+    cap_drop: [ALL]
+    mem_limit: 96m
+    cpus: 0.5
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    volumes:
+      - ./web-container.conf:/etc/nginx/nginx.conf:ro
+      - ../web:/srv/web:ro
+      - ../WEB-NOTICES.txt:/srv/WEB-NOTICES.txt:ro
+      - /var/lib/remotedesk-socket:/socket
+
+  turn:
+    <<: *service
+    image: coturn/coturn:4.19.2-r0@sha256:ccdbc51e6f072130b0fc9eebda21f8d026d0a25581746c52557e887818011a3f
+    # The dedicated VPS owns the advertised IPv4. No Docker UDP port proxy.
+    network_mode: ${RD_TURN_NETWORK:-host}
+    user: "65534:65534"
+    entrypoint: [turnserver]
+    command: ["-c", "/etc/remotedesk/tls/turnserver.conf", "--pidfile=/tmp/turnserver.pid"]
+    volumes:
+      - /etc/remotedesk-docker/turn:/etc/remotedesk/tls:ro
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    mem_limit: 256m
+    cpus: 1.0
+
+  admin:
+    <<: *api
+    profiles: [tools]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    environment:
+      <<: *runtime
+      PGUSER: remotedesk_owner
+    volumes:
+      - /etc/remotedesk-docker/owner:/run/credentials:ro
+      - /etc/remotedesk-docker/pg-ca.pem:/run/pg-ca.pem:ro
+
+  dump:
+    profiles: [tools]
+    image: *postgres
+    networks: [private]
+    user: "70:70"
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    mem_limit: 256m
+    pids_limit: 32
+    environment:
+      <<: *db-env
+      PGUSER: remotedesk_backup
+      PGPASSFILE: /run/pgpass
+    volumes:
+      - /etc/remotedesk-docker/pg-ca.pem:/run/pg-ca.pem:ro
+      - /etc/remotedesk-docker/backup/pgpass:/run/pgpass:ro
+    entrypoint: [pg_dump, -w, -Fc, --no-owner, --no-acl, --lock-wait-timeout=5s]
+
+networks:
+  private:
+    internal: true
+volumes:
+  pgdata:
+    external: true
+    name: remotedesk-production-pg18

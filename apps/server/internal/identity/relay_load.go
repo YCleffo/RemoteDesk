@@ -15,13 +15,25 @@ type linkSample struct {
 	rx, tx uint64
 }
 
-func readLink(name string) (linkSample, error) {
+// Compose mounts only the selected host interface's counters read-only.
+func linkDirectory(name string) (string, error) {
+	iface, host := strings.CutPrefix(name, "host:")
+	if !regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$").MatchString(iface) {
+		return "", errors.New("invalid relay interface")
+	}
+	if host {
+		return "/run/relay/" + iface, nil
+	}
+	return "/sys/class/net/" + iface + "/statistics", nil
+}
+
+func readLink(dir string) (linkSample, error) {
 	s := linkSample{at: time.Now()}
 	for _, field := range []struct {
 		name string
 		dst  *uint64
 	}{{"rx_bytes", &s.rx}, {"tx_bytes", &s.tx}} {
-		b, err := os.ReadFile("/sys/class/net/" + name + "/statistics/" + field.name)
+		b, err := os.ReadFile(dir + "/" + field.name)
 		if err != nil {
 			return linkSample{}, err
 		}
@@ -80,10 +92,14 @@ func (a *API) MonitorRelay(ctx context.Context, name, capacity string) error {
 		return nil
 	}
 	mbps, err := strconv.ParseUint(capacity, 10, 32)
-	if err != nil || mbps == 0 || mbps > 1000000 || len(a.desktopICE.turn) != 1 || !regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$").MatchString(name) {
+	if err != nil || mbps == 0 || mbps > 1000000 || len(a.desktopICE.turn) != 1 {
 		return errors.New("invalid relay monitor configuration")
 	}
-	initial, err := readLink(name)
+	dir, err := linkDirectory(name)
+	if err != nil {
+		return err
+	}
+	initial, err := readLink(dir)
 	if err != nil {
 		return err
 	}
@@ -96,7 +112,7 @@ func (a *API) MonitorRelay(ctx context.Context, name, capacity string) error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				sample, _ := readLink(name) // A missing sample clears stale pressure.
+				sample, _ := readLink(dir) // A missing sample clears stale pressure.
 				pct, level, valid := meter.observe(sample, mbps)
 				a.relayPressure.Store(level)
 				a.relayUtilization.Store(pct)

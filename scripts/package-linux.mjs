@@ -74,6 +74,7 @@ writeFileSync(join(stage, 'build.json'), JSON.stringify({ candidate, commit, go:
 mkdirSync(join(stage, 'ops'))
 for (const file of [
   'nginx.conf', 'runtime.env.example', 'turnserver.conf.template', 'render-turn.py',
+  'compose.yaml', 'docker.sh', 'web-container.conf', 'pg_hba.conf',
   'roles.sql', 'privileges.sql', 'backup.sh', 'restore.sh', 'probe.sh',
   'alert.py', 'remotedesk-alert@.service', 'remotedesk.service', 'remotedesk-probe.service', 'remotedesk-probe.timer',
   'remotedesk-backup.service', 'remotedesk-backup.timer',

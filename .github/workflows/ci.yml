@@ -135,6 +135,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y nginx postgresql-16 age jq
       - run: npm ci && npm run package:linux
         working-directory: apps/web
+      - run: bash tests/docker-production.sh
       - run: bash tests/production.sh
   compose:
     runs-on: ubuntu-latest

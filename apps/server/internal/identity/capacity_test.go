@@ -211,3 +211,19 @@ func TestLinkPressure(t *testing.T) {
 		t.Fatal("counter reset")
 	}
 }
+
+func TestRelayCounterDirectories(t *testing.T) {
+	for input, want := range map[string]string{
+		"eth0":          "/sys/class/net/eth0/statistics",
+		"host:enp1s0.2": "/run/relay/enp1s0.2",
+	} {
+		if got, err := linkDirectory(input); err != nil || got != want {
+			t.Fatalf("linkDirectory(%q) = %q, %v", input, got, err)
+		}
+	}
+	for _, input := range []string{"", "host:", "host:../etc", "host:..", "host:host:eth0", "eth0/tx_bytes"} {
+		if _, err := linkDirectory(input); err == nil {
+			t.Fatalf("accepted invalid interface %q", input)
+		}
+	}
+}
