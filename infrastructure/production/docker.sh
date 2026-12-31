@@ -102,7 +102,7 @@ source "$cfg/compose.env"
 
 sql() { dc exec -T -u postgres db psql -wX -v ON_ERROR_STOP=1 -U postgres -d remotedesk "$@"; }
 migrate() {
-    dc build api
+    dc build api turn
     dc up -d --wait --wait-timeout 100 db
     if [[ ! -e $cfg/passwords-set ]]; then
         [[ $(sql -Atc "SELECT count(*) FROM pg_roles WHERE rolname IN ('remotedesk_owner','remotedesk_app','remotedesk_backup')") == 3 ]] ||

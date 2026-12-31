@@ -42,13 +42,14 @@ cleanup() {
 trap cleanup EXIT
 dc --profile tools config --format json | jq -e '
     .networks.private.internal and .volumes.pgdata.external and
-    .services.turn.network_mode=="service:api" and
+    .services.turn.network_mode=="service:api" and .services.turn.cap_drop==["ALL"] and
     all(.services[]; (.ports // []) == [] and .network_mode!="host")'
 rd up
 dc ps -q | xargs sudo docker inspect | jq -e '
     length==4 and all(.[]; .State.Running and (.State.Restarting|not) and ((.HostConfig.PortBindings // {}) == {}))'
 pid=$(sudo docker inspect --format '{{.State.Pid}}' "$(dc ps -q turn)")
 (( pid > 0 ))
+sudo grep -Eq '^CapEff:[[:space:]]+0+$' "/proc/$pid/status"
 sudo nsenter -t "$pid" -n timeout 10 openssl s_client -connect 127.0.0.1:5349 \
     -servername turn.example.org -verify_hostname turn.example.org -verify_return_error \
     -CAfile "$lineage/fullchain.pem" -brief </dev/null

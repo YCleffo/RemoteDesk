@@ -116,11 +116,21 @@ services:
 
   turn:
     <<: *service
-    image: coturn/coturn:4.19.2-r0@sha256:ccdbc51e6f072130b0fc9eebda21f8d026d0a25581746c52557e887818011a3f
+    image: remotedesk-turn:${RD_RELEASE:?Missing release}
+    pull_policy: never
+    build:
+      context: .
+      network: none
+      dockerfile_inline: |
+        FROM coturn/coturn:4.19.2-r0@sha256:ccdbc51e6f072130b0fc9eebda21f8d026d0a25581746c52557e887818011a3f
+        # Upstream sets cap_net_bind_service=ep. All our ports are unprivileged.
+        USER 0:0
+        RUN install -m 0555 /usr/bin/turnserver /usr/local/bin/turnserver
+        USER 65534:65534
     # The dedicated VPS owns the advertised IPv4. No Docker UDP port proxy.
     network_mode: ${RD_TURN_NETWORK:-host}
     user: "65534:65534"
-    entrypoint: [turnserver]
+    entrypoint: [/usr/local/bin/turnserver]
     command: ["-c", "/etc/remotedesk/tls/turnserver.conf", "--pidfile=/tmp/turnserver.pid"]
     healthcheck:
       test:
