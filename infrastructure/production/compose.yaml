@@ -122,6 +122,20 @@ services:
     user: "65534:65534"
     entrypoint: [turnserver]
     command: ["-c", "/etc/remotedesk/tls/turnserver.conf", "--pidfile=/tmp/turnserver.pid"]
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          ip=$$(sed -n 's/^listening-ip=//p' /etc/remotedesk/tls/turnserver.conf) &&
+          test -n "$$ip" &&
+          openssl s_client -connect "$$ip:5349" -servername ${RD_TURN}
+          -verify_hostname ${RD_TURN} -verify_return_error -partial_chain
+          -CAfile /etc/remotedesk/tls/fullchain.pem -brief </dev/null
+      interval: 30s
+      timeout: 5s
+      retries: 2
+      start_period: 8s
+      start_interval: 2s
     volumes:
       - /etc/remotedesk-docker/turn:/etc/remotedesk/tls:ro
     read_only: true

@@ -28,6 +28,12 @@ dc() {
         --env-file "$cfg/compose.env" -f ops/compose.yaml "$@"
 }
 cleanup() {
+    result=$?
+    if (( result )); then
+        dc logs --no-log-prefix --tail 100 turn 2>&1 |
+            grep -Ei 'error|aborting|unable|cannot|wrong|failed|invalid|unknown|bad configuration|usage:|denied' |
+            grep -Eiv 'secret|password|credential|private key|token|session|[0-9a-f]{32}' | tail -20 || true
+    fi
     if [[ -f nginx.pid ]]; then sudo nginx -p "$tmp" -c "$tmp/nginx.conf" -s quit; fi
     dc down --timeout 15
 }
@@ -38,8 +44,9 @@ dc --profile tools config --format json | jq -e '
     all(.services[]; (.ports // []) == [] and .network_mode!="host")'
 rd up
 dc ps -q | xargs sudo docker inspect | jq -e '
-    length==4 and all(.[]; .State.Running and ((.HostConfig.PortBindings // {}) == {}))'
+    length==4 and all(.[]; .State.Running and (.State.Restarting|not) and ((.HostConfig.PortBindings // {}) == {}))'
 pid=$(sudo docker inspect --format '{{.State.Pid}}' "$(dc ps -q turn)")
+(( pid > 0 ))
 sudo nsenter -t "$pid" -n timeout 10 openssl s_client -connect 127.0.0.1:5349 \
     -servername turn.example.org -verify_hostname turn.example.org -verify_return_error \
     -CAfile "$lineage/fullchain.pem" -brief </dev/null

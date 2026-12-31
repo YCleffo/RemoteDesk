@@ -40,7 +40,7 @@
 
 ## Docker Compose на VPS
 
-Для нового развёртывания на Linux x86-64 используйте проверенный [Linux-архив](#production) с `candidate=false`. Нужны Docker Engine с BuildKit, Compose v2.20+ или новее, Bash, iproute2, Python 3.11+, OpenSSL, curl, jq, age, Nginx и Certbot на хосте. Команды выполняются от root в распакованной версии. Не запускайте здесь корневой Compose разработки. На одном узле выберите один вариант запуска RemoteDesk.
+Для нового развёртывания на Linux x86-64 используйте проверенный [Linux-архив](#production) с `candidate=false`. Нужны Docker Engine 25+ с BuildKit, Compose v2.20.2+, Bash, iproute2, Python 3.11+, OpenSSL, curl, jq, age, Nginx и Certbot на хосте. Команды выполняются от root в распакованной версии. Не запускайте здесь корневой Compose разработки. На одном узле выберите один вариант запуска RemoteDesk.
 
 У обоих имён должны быть A-записи на выделенный IPv4 локального интерфейса VPS без NAT. Сохраните обработчик HTTP-01 на 80 и настройте один сертификат с обоими именами в `/etc/letsencrypt/live/remotedesk/`. Входящие порты для сайта и Coturn указаны ниже в разделе о сети. Проверьте, что серверы из другой установки не занимают их и в Nginx нет второго сайта для того же имени. Новый проект `remotedesk-production` использует отдельный том PostgreSQL 18. Он не переносит учётные записи с установленного на хосте PostgreSQL.
 
