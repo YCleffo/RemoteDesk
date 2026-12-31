@@ -21,7 +21,8 @@ sudo unshare --net bash -ec '
     ip address add 1.1.1.1/32 dev lo
     bash ops/docker.sh init desk.example.org turn.example.org 1.1.1.1 1000
 '
-sudo sed -i 's/^listening-ip=.*/listening-ip=127.0.0.1/;s/^relay-ip=.*/relay-ip=127.0.0.1/' "$cfg/turn/turnserver.conf"
+sudo sed -i -e 's/^listening-ip=.*/listening-ip=127.0.0.1/' -e 's/^relay-ip=.*/relay-ip=127.0.0.1/' \
+    -e 's|^log-file=.*|log-file=stdout|' "$cfg/turn/turnserver.conf"
 rd() { sudo env RD_TURN_NETWORK=service:api CURL_CA_BUNDLE="$lineage/fullchain.pem" bash ops/docker.sh "$@"; }
 dc() {
     sudo env RD_TURN_NETWORK=service:api RD_RELEASE="$GITHUB_SHA" docker compose -p remotedesk-production \
@@ -30,9 +31,10 @@ dc() {
 cleanup() {
     result=$?
     if (( result )); then
-        dc logs --no-log-prefix --tail 100 turn 2>&1 |
-            grep -Ei 'error|aborting|unable|cannot|wrong|failed|invalid|unknown|bad configuration|usage:|denied' |
-            grep -Eiv 'secret|password|credential|private key|token|session|[0-9a-f]{32}' | tail -20 || true
+        sudo docker inspect --format '{{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}} {{range .State.Health.Log}}{{.Output}}{{end}}' "$(dc ps -aq turn)" || true
+        dc logs --no-log-prefix --tail 120 turn 2>&1 |
+            grep -Eiv 'secret|password|credential|private key|token|session|[0-9a-f]{32}' |
+            sed -E 's/^.*(ERROR|WARNING|FATAL)/\1/' | sort -u | head -60 || true
     fi
     if [[ -f nginx.pid ]]; then sudo nginx -p "$tmp" -c "$tmp/nginx.conf" -s quit; fi
     dc down --timeout 15
